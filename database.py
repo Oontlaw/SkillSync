@@ -248,6 +248,9 @@ class CommunityEvent(db.Model):
 
 class AdminCorrection(db.Model):
     __tablename__ = "admin_corrections"
+    __table_args__ = (
+        db.Index("ix_admin_corrections_worker_created", "worker_id", "created_at"),
+    )
 
     id = db.Column(db.Integer, primary_key=True)
     worker_id = db.Column(db.Integer, db.ForeignKey("workers.id"), nullable=False)
@@ -263,6 +266,15 @@ class AdminCorrection(db.Model):
 
 class MessageRecord(db.Model):
     __tablename__ = "message_records"
+    __table_args__ = (
+        db.Index("ix_message_records_guild_created", "guild_id", "created_at"),
+        db.Index(
+            "ix_message_records_guild_discord_created",
+            "guild_id",
+            "discord_id",
+            "created_at",
+        ),
+    )
 
     id = db.Column(db.Integer, primary_key=True)
     discord_id = db.Column(db.String(50), nullable=False, index=True)
@@ -428,6 +440,17 @@ class GuildMember(db.Model):
     """Stores member information per guild with staff flags and presence tracking."""
 
     __tablename__ = "guild_members"
+    __table_args__ = (
+        db.UniqueConstraint(
+            "guild_id", "member_id", name="uq_guild_members_guild_member"
+        ),
+        db.Index(
+            "ix_guild_members_guild_online_seen",
+            "guild_id",
+            "is_online",
+            "last_seen_online",
+        ),
+    )
 
     id = db.Column(db.Integer, primary_key=True)
     guild_id = db.Column(db.String(50), nullable=False, index=True)
@@ -476,6 +499,7 @@ class GuildChannel(db.Model):
 
 class MentionRecord(db.Model):
     __tablename__ = "mention_records"
+    __table_args__ = (db.Index("ix_mention_records_created_at", "created_at"),)
 
     id = db.Column(db.Integer, primary_key=True)
     mentioner_id = db.Column(db.String(50), nullable=False, index=True)
@@ -493,6 +517,11 @@ class MentionRecord(db.Model):
 
 class BehavioralAnomaly(db.Model):
     __tablename__ = "behavioral_anomalies"
+    __table_args__ = (
+        db.Index(
+            "ix_behavioral_anomalies_detected_cleared", "detected_at", "cleared_at"
+        ),
+    )
 
     id = db.Column(db.Integer, primary_key=True)
     discord_id = db.Column(db.String(50), nullable=False, index=True)
@@ -513,6 +542,15 @@ class BehavioralAnomaly(db.Model):
 
 class PredictionLog(db.Model):
     __tablename__ = "prediction_logs"
+    __table_args__ = (
+        db.Index("ix_prediction_logs_model_time", "model_name", "prediction_time"),
+        db.Index(
+            "ix_prediction_logs_pending_actual",
+            "model_name",
+            "prediction_time",
+            postgresql_where=db.text("actual_value IS NULL"),
+        ),
+    )
 
     id = db.Column(db.Integer, primary_key=True)
     model_name = db.Column(db.String(50), nullable=False, index=True)
@@ -557,6 +595,10 @@ class AutoModRule(db.Model):
 
 class VoiceActivity(db.Model):
     __tablename__ = "voice_activity"
+    __table_args__ = (
+        db.Index("ix_voice_activity_created_at", "created_at"),
+        db.Index("ix_voice_activity_guild_created", "guild_id", "created_at"),
+    )
 
     id = db.Column(db.Integer, primary_key=True)
     discord_id = db.Column(db.String(50), nullable=False, index=True)
@@ -579,6 +621,7 @@ class PingJoinEvent(db.Model):
     """Records when a moderator pings @everyone and new members join within 20 min."""
 
     __tablename__ = "ping_join_events"
+    __table_args__ = (db.Index("ix_ping_join_events_created_at", "created_at"),)
 
     id = db.Column(db.Integer, primary_key=True)
     guild_id = db.Column(db.String(50), nullable=False, index=True)
@@ -596,6 +639,9 @@ class PingJoinEvent(db.Model):
 
 class BurnoutRisk(db.Model):
     __tablename__ = "burnout_risks"
+    __table_args__ = (
+        db.Index("ix_burnout_risks_discord_detected", "discord_id", "detected_at"),
+    )
 
     id = db.Column(db.Integer, primary_key=True)
     worker_id = db.Column(
@@ -733,6 +779,18 @@ class PingEvent(db.Model):
         db.UniqueConstraint(
             "message_id", "pingee_id", name="uq_ping_events_message_pingee"
         ),
+        db.Index(
+            "ix_ping_events_guild_pair_created",
+            "guild_id",
+            "pinger_id",
+            "pingee_id",
+            "created_at",
+        ),
+        db.Index(
+            "ix_ping_events_pending_created",
+            "created_at",
+            postgresql_where=db.text("addressed IS NULL"),
+        ),
     )
 
     id = db.Column(db.Integer, primary_key=True)
@@ -826,6 +884,14 @@ class MessageRef(db.Model):
     resolve ping_events and attribute interactions. Pruned on cleanup."""
 
     __tablename__ = "message_refs"
+    __table_args__ = (
+        db.Index(
+            "ix_message_refs_guild_author_created",
+            "guild_id",
+            "author_id",
+            "created_at",
+        ),
+    )
 
     id = db.Column(db.Integer, primary_key=True)
     guild_id = db.Column(db.String(50), nullable=False, index=True)
@@ -922,6 +988,7 @@ class UserBehaviorState(db.Model):
         db.UniqueConstraint(
             "guild_id", "discord_id", name="uq_user_behavior_state_guild_member"
         ),
+        db.Index("ix_user_behavior_state_last_updated", "last_updated_date"),
     )
 
     id = db.Column(db.Integer, primary_key=True)
@@ -1041,6 +1108,9 @@ class PairLifetime(db.Model):
     last_interaction_at = db.Column(db.DateTime, nullable=True)
     peak_affinity = db.Column(db.Float, nullable=True)
     peak_month = db.Column(db.Date, nullable=True)
+    ewma_unaddressed_rate = db.Column(db.Float, nullable=True)
+    ewma_return_rate = db.Column(db.Float, nullable=True)
+    ewma_median_response_minutes = db.Column(db.Float, nullable=True)
     updated_at = db.Column(
         db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
     )
@@ -1099,3 +1169,34 @@ class ModelRegistry(db.Model):
     artifact_path = db.Column(db.Text, nullable=False)
     is_active = db.Column(db.Boolean, nullable=False, default=True, index=True)
     pruned_at = db.Column(db.DateTime, nullable=True)
+
+
+class AppState(db.Model):
+    """Durable key-value store for catch-up watermarks and periodic job timestamps."""
+
+    __tablename__ = "app_state"
+
+    key = db.Column(db.String(100), primary_key=True)
+    value = db.Column(db.Text, nullable=True)
+    updated_at = db.Column(
+        db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+
+def get_app_state(key: str, default: str | None = None) -> str | None:
+    """Return persisted AppState value for key, or default if absent."""
+    row = db.session.get(AppState, key)
+    return row.value if row is not None else default
+
+
+def set_app_state(key: str, value: str | None, *, commit: bool = True) -> AppState:
+    """Upsert an AppState key/value pair."""
+    row = db.session.get(AppState, key)
+    if row is None:
+        row = AppState(key=key, value=value)
+        db.session.add(row)
+    else:
+        row.value = value
+    if commit:
+        db.session.commit()
+    return row

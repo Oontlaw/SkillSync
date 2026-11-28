@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from bot_core.config import (
+    ACTIVITY_BUFFER_LIMIT,
     MAX_BUFFER_SIZE,
     MESSAGE_BUFFER_LIMIT,
     MENTION_BUFFER_LIMIT,
@@ -7,6 +8,7 @@ from bot_core.config import (
     REF_BUFFER_LIMIT,
 )
 from bot_core.state import (
+    activity_buffer,
     last_staff_activity, content_trust, message_buffer, mention_buffer,
     pending_mentions, automod_alert_channels, active_pings,
     ping_buffer, message_ref_buffer,
@@ -16,6 +18,7 @@ from bot_core.parsers import extract_warn_from_embed, extract_automod_alert
 from bot_core.ping_detect import extract_pings
 from bot_core.api_client import api_post
 from bot_core.state import (
+    flush_activity_buffer,
     flush_message_buffer, flush_mention_buffer,
     flush_ping_buffer, flush_message_ref_buffer,
 )
@@ -123,7 +126,7 @@ async def handle_message(bot, message):
                 'timestamp': now
             }
             log(f'STAFF ACTIVE: {author.name} in {guild.name}')
-            await api_post('/observer/activity', {
+            activity_buffer.append({
                 'discord_id': str(author.id),
                 'staff_name': author.name,
                 'channel': message.channel.name,
@@ -132,6 +135,10 @@ async def handle_message(bot, message):
                 'message_length': len(message.content),
                 'timestamp': now.isoformat()
             })
+            if len(activity_buffer) >= ACTIVITY_BUFFER_LIMIT:
+                await flush_activity_buffer()
+            elif len(activity_buffer) > MAX_BUFFER_SIZE:
+                activity_buffer[:] = activity_buffer[-MAX_BUFFER_SIZE:]
 
     # ── Job 3: Buffer human messages for behavioral analysis ──
     is_public = is_channel_public(message.channel, guild)

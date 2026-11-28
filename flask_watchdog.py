@@ -23,6 +23,8 @@ from datetime import datetime
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 LOG_FILE = os.path.join(BASE, "flask_watchdog.log")
+SERVER_LOG_FILE = os.path.join(BASE, "flask_server.log")
+MAX_SERVER_LOG_BYTES = 5 * 1024 * 1024
 VENV_PYTHON = os.path.join(BASE, ".venv", "Scripts", "python.exe")
 
 HEALTH_URL = "http://127.0.0.1:5000/health"
@@ -45,13 +47,31 @@ def _log(msg):
         pass
 
 
+_server_log_fh = None
+
+
 def _start_flask():
+    global _server_log_fh
+    if _server_log_fh is not None:
+        try:
+            _server_log_fh.close()
+        except OSError:
+            pass
+    if os.path.exists(SERVER_LOG_FILE) and os.path.getsize(SERVER_LOG_FILE) > MAX_SERVER_LOG_BYTES:
+        rotated = SERVER_LOG_FILE + ".1"
+        try:
+            if os.path.exists(rotated):
+                os.remove(rotated)
+            os.rename(SERVER_LOG_FILE, rotated)
+        except OSError:
+            pass
+    _server_log_fh = open(SERVER_LOG_FILE, "a", encoding="utf-8", buffering=1)
     python = VENV_PYTHON if os.path.exists(VENV_PYTHON) else sys.executable
     return subprocess.Popen(
         [python, "-u", "run_dashboard.py"],
         cwd=BASE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stdout=_server_log_fh,
+        stderr=subprocess.STDOUT,
         creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
     )
 

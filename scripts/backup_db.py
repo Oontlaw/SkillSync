@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BACKUP_DIR = os.path.join(BASE, "backups")
 RETENTION_DAYS = 14
+BACKUP_COOLDOWN_HOURS = float(os.getenv("BACKUP_COOLDOWN_HOURS", "20"))
 
 PG_DUMP_CANDIDATES = [
     r"C:\Program Files\PostgreSQL\18\bin\pg_dump.exe",
@@ -48,7 +49,33 @@ def _find_pg_dump():
     return None
 
 
-def run_backup():
+def _recent_backup_age_hours():
+    if not os.path.isdir(BACKUP_DIR):
+        return None
+    newest_mtime = None
+    for name in os.listdir(BACKUP_DIR):
+        if not name.startswith("skillsync_") or not name.endswith(".dump"):
+            continue
+        path = os.path.join(BACKUP_DIR, name)
+        if os.path.getsize(path) <= 0:
+            continue
+        mtime = os.path.getmtime(path)
+        if newest_mtime is None or mtime > newest_mtime:
+            newest_mtime = mtime
+    if newest_mtime is None:
+        return None
+    return (datetime.now().timestamp() - newest_mtime) / 3600.0
+
+
+def run_backup(force=False):
+    if not force:
+        age_hours = _recent_backup_age_hours()
+        if age_hours is not None and age_hours < BACKUP_COOLDOWN_HOURS:
+            return {
+                "ok": True,
+                "skipped": True,
+                "age_hours": round(age_hours, 2),
+            }
     url = _load_database_url()
     if not url:
         return {"ok": False, "error": "DATABASE_URL not set"}
@@ -96,8 +123,14 @@ def prune_old_backups():
 
 
 if __name__ == "__main__":
-    result = run_backup()
-    if result.get("ok"):
+    force = "--force" in sys.argv[1:]
+    result = run_backup(force=force)
+    if result.get("skipped"):
+        print(
+            f"[Backup] Skipped (last backup {result['age_hours']}h ago < "
+            f"{BACKUP_COOLDOWN_HOURS:.0f}h cooldown)"
+        )
+    elif result.get("ok"):
         removed = prune_old_backups()
         print(
             f"[Backup] OK {result['file']} ({result['size_bytes']} bytes, "

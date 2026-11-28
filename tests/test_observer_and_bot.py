@@ -115,3 +115,37 @@ def test_scan_resets_online_set_before_seeding(monkeypatch):
     monkeypatch.setattr('bot_core.scanner.api_post', fake_post)
     asyncio.run(scan_guild(fake_guild))
     assert bot_state.online_members['1'] == set()
+
+
+def test_phase0_activity_batch_presence_coalesce_and_ref_retention(app, client):
+    from database import GuildMember, Worker
+
+    with app.app_context():
+        db.session.add(Worker(name='Mod', email='mod@example.com', discord_id='42'))
+        db.session.commit()
+
+    act = client.post(
+        '/api/observer/activity',
+        json=[{'discord_id': '42', 'staff_name': 'Mod', 'channel': 'gen', 'guild': 'G', 'guild_id': '1'}],
+        headers=api_headers(),
+    )
+    assert act.status_code == 200
+    assert act.get_json()['recorded'] == 1
+
+    pres = client.post(
+        '/api/observer/presence',
+        json={'updates': [
+            {'guild_id': '1', 'member_id': '42', 'name': 'Mod', 'is_online': True, 'status': 'online'},
+            {'guild_id': '1', 'member_id': '42', 'name': 'Mod', 'is_online': False, 'status': 'offline'},
+        ]},
+        headers=api_headers(),
+    )
+    assert pres.status_code == 200
+    with app.app_context():
+        rows = GuildMember.query.filter_by(guild_id='1', member_id='42').all()
+        assert len(rows) == 1
+        assert rows[0].is_online is False
+
+    clean = client.post('/api/observer/cleanup', json={}, headers=api_headers())
+    assert clean.status_code == 200
+    assert clean.get_json()['message_ref_days'] == 35

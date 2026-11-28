@@ -283,7 +283,8 @@ def compute_behavior_metrics(day=None, now=None):
     # rebuild for the target date
     db.session.query(BehaviorMetricDaily).filter(
         BehaviorMetricDaily.date == target_date
-    ).delete()
+    ).delete(synchronize_session=False)
+    db.session.flush()
     if rows:
         db.session.add_all([BehaviorMetricDaily(**r) for r in rows])
     db.session.commit()

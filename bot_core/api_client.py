@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+import functools
 import requests
 from bot_core.config import SKILLSYNC_API, API_KEY
 from bot_core.logging import log
@@ -22,11 +23,11 @@ except ImportError:
     _inc_http = _dec_http = None
 
 
-def _api_post_sync(endpoint, payload):
+def _api_post_sync(endpoint, payload, timeout=30):
     """Send data to SkillSync backend silently. Returns response JSON or None."""
     try:
         r = requests.post(f'{SKILLSYNC_API}{endpoint}', json=payload,
-                         headers={'Authorization': f'Bearer {API_KEY}'}, timeout=5)
+                         headers={'Authorization': f'Bearer {API_KEY}'}, timeout=timeout)
         if r.ok:
             return r.json()
         log(f'API {endpoint} returned {r.status_code}')
@@ -46,11 +47,11 @@ def _api_get_sync(url, **kwargs):
     return None
 
 
-async def api_post(endpoint, payload):
+async def api_post(endpoint, payload, timeout=30):
     """Send data to SkillSync backend silently and asynchronously. Returns response JSON or None."""
     if _inc_http: _inc_http()
     try:
-        return await asyncio.get_event_loop().run_in_executor(_http_executor, _api_post_sync, endpoint, payload)
+        return await asyncio.get_event_loop().run_in_executor(_http_executor, _api_post_sync, endpoint, payload, timeout)
     finally:
         if _dec_http: _dec_http()
 
@@ -59,6 +60,8 @@ async def api_get(url, **kwargs):
     """Async GET via dedicated HTTP executor."""
     if _inc_http: _inc_http()
     try:
-        return await asyncio.get_event_loop().run_in_executor(_http_executor, _api_get_sync, url, **kwargs)
+        return await asyncio.get_event_loop().run_in_executor(
+            _http_executor, functools.partial(_api_get_sync, url, **kwargs)
+        )
     finally:
         if _dec_http: _dec_http()

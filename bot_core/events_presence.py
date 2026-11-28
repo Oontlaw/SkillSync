@@ -26,20 +26,6 @@ async def handle_presence_update(before, after):
         track_online(guild_id, after.id)
     elif after.status == discord.Status.offline and before.status != discord.Status.offline:
         track_offline(guild_id, after.id)
-    presence_buffer.append({
-        'discord_id': str(after.id),
-        'staff_name': after.name,
-        'action_type': 'presence_change',
-        'old_status': str(before.status),
-        'new_status': str(after.status),
-        'guild': after.guild.name,
-        'guild_id': str(after.guild.id),
-        'timestamp': datetime.now(timezone.utc).isoformat()
-    })
-    if len(presence_buffer) > MAX_BUFFER_SIZE:
-        presence_buffer[:] = presence_buffer[-MAX_BUFFER_SIZE:]
-    if len(presence_buffer) >= PRESENCE_BUFFER_LIMIT:
-        await flush_presence_buffer()
 
     if not after.bot:
         activities = [a for a in after.activities if not isinstance(a, discord.CustomActivity)]

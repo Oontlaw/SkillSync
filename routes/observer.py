@@ -1,7 +1,9 @@
 import json
 import math
-import os
 import logging
+import math
+import os
+import threading
 import time
 import uuid
 from collections import defaultdict
@@ -9,9 +11,10 @@ from datetime import date, datetime, timedelta
 from functools import wraps
 
 from flask import Blueprint, jsonify, request
-from sqlalchemy import func
+from sqlalchemy import func, tuple_
 
 from database import (
+    AppState,
     AutoModRule,
     AutoModTrigger,
     BehavioralAnomaly,
@@ -36,6 +39,8 @@ from database import (
     VoiceActivity,
     Worker,
     db,
+    get_app_state,
+    set_app_state,
 )
 from ml import anomaly as ml_anomaly
 from ml import burnout as ml_burnout
@@ -92,10 +97,20 @@ if not API_KEY:
     )
 
 
-# Simple in-memory rate limiter: max 300 requests per 60-second window per API key
+# Simple in-memory rate limiter: max 600 requests per 60-second window per endpoint bucket
 _rate_limit_window = 60  # seconds
-_rate_limit_max = 300  # requests per window
+_rate_limit_max = 600  # requests per window
 _rate_limit_counts = defaultdict(list)  # key -> list of timestamps
+_rate_limit_lock = threading.Lock()
+_compute_lock = threading.Lock()
+_retrain_lock = threading.Lock()
+_guild_member_lock = threading.Lock()
+
+
+def _acquire_pg_advisory_lock(lock_id: int) -> None:
+    """Serialize heavy write transactions on PostgreSQL without breaking SQLite tests."""
+    if db.engine.dialect.name == "postgresql":
+        db.session.execute(db.text("SELECT pg_advisory_xact_lock(:id)"), {"id": lock_id})
 
 
 def _check_rate_limit(key: str) -> bool:
@@ -105,24 +120,27 @@ def _check_rate_limit(key: str) -> bool:
     """
     now = time.time()
     window_start = now - _rate_limit_window
-    timestamps = _rate_limit_counts[key]
-    # Remove timestamps outside the current window
-    _rate_limit_counts[key] = [t for t in timestamps if t > window_start]
-    if len(_rate_limit_counts[key]) >= _rate_limit_max:
-        return False
-    _rate_limit_counts[key].append(now)
-    return True
+    with _rate_limit_lock:
+        timestamps = _rate_limit_counts[key]
+        recent = [t for t in timestamps if t > window_start]
+        if len(recent) >= _rate_limit_max:
+            _rate_limit_counts[key] = recent
+            return False
+        recent.append(now)
+        _rate_limit_counts[key] = recent
+        return True
 
 
 def require_api_key(f):
-    """Requires Bearer token matching API_KEY env var. Enforces rate limit."""
+    """Requires Bearer token matching API_KEY env var. Enforces per-endpoint rate limit."""
 
     @wraps(f)
     def decorated(*args, **kwargs):
         auth = request.headers.get("Authorization", "")
         if not auth.startswith("Bearer ") or auth.split(" ", 1)[1] != API_KEY:
             return jsonify({"error": "Unauthorized"}), 401
-        if not _check_rate_limit(API_KEY):
+        bucket = f"{API_KEY}:{request.endpoint or request.path}"
+        if not _check_rate_limit(bucket):
             return jsonify(
                 {
                     "error": "Rate limit exceeded",
@@ -410,48 +428,77 @@ def log_warn():
 @require_api_key
 def log_activity():
     """
-    Receives passive staff message activity.
+    Receives passive staff message activity (single event or buffered list).
     Aggregated in memory — not logged per-message to avoid spam.
     Every 20 messages = 1 activity point.
     """
     data = request.json
-    discord_id = data.get("discord_id")
-    staff_name = data.get("staff_name")
-    channel = data.get("channel")
-    guild = data.get("guild")
+    if not data:
+        return jsonify({"error": "No JSON body"}), 400
 
-    if not discord_id or not staff_name:
-        return jsonify({"error": "discord_id and staff_name are required"}), 400
+    items = data if isinstance(data, list) else [data]
+    recorded = 0
+    last_count = 0
+    awarded_entries = []
 
-    if discord_id not in staff_activity:
-        staff_activity[discord_id] = {
-            "name": staff_name,
-            "message_count": 0,
-            "channels": set(),
-            "guild": guild,
-        }
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        discord_id = sanitize_str(item.get("discord_id"), 50)
+        staff_name = sanitize_str(item.get("staff_name"), 100)
+        channel = item.get("channel")
+        guild = item.get("guild")
+        if not discord_id or not staff_name:
+            if not isinstance(data, list):
+                return jsonify({"error": "discord_id and staff_name are required"}), 400
+            continue
 
-    staff_activity[discord_id]["message_count"] += 1
-    staff_activity[discord_id]["channels"].add(channel)
-    staff_activity[discord_id]["last_seen"] = datetime.utcnow().isoformat()
+        if discord_id not in staff_activity:
+            staff_activity[discord_id] = {
+                "name": staff_name,
+                "message_count": 0,
+                "channels": set(),
+                "guild": guild,
+            }
 
-    # Every 20 messages, award 1 activity point
-    count = staff_activity[discord_id]["message_count"]
-    if count % 20 == 0:
-        worker = Worker.query.filter_by(discord_id=discord_id).first()
-        if worker:
-            log = ScoreLog(
-                worker_id=worker.id,
-                change=1,
-                reason=f"[Discord] Active in {len(staff_activity[discord_id]['channels'])} channel(s) in {guild}",
-                source="discord",
-                admin_correction=False,
-                guild_id=sanitize_str(data.get("guild_id"), 50),
+        staff_activity[discord_id]["message_count"] += 1
+        staff_activity[discord_id]["channels"].add(channel)
+        staff_activity[discord_id]["last_seen"] = datetime.utcnow().isoformat()
+        recorded += 1
+
+        last_count = staff_activity[discord_id]["message_count"]
+        if last_count % 20 == 0:
+            awarded_entries.append(
+                (
+                    discord_id,
+                    len(staff_activity[discord_id]["channels"]),
+                    guild,
+                    sanitize_str(item.get("guild_id"), 50),
+                )
             )
-            db.session.add(log)
-            db.session.commit()
 
-    return jsonify({"message": "Activity recorded", "total_messages": count}), 200
+    if awarded_entries:
+        dids = {d for d, _, _, _ in awarded_entries}
+        worker_map = {
+            w.discord_id: w
+            for w in Worker.query.filter(Worker.discord_id.in_(dids)).all()
+        }
+        for did, ch_count, guild_name, gid in awarded_entries:
+            worker = worker_map.get(did)
+            if worker:
+                db.session.add(
+                    ScoreLog(
+                        worker_id=worker.id,
+                        change=1,
+                        reason=f"[Discord] Active in {ch_count} channel(s) in {guild_name}",
+                        source="discord",
+                        admin_correction=False,
+                        guild_id=gid,
+                    )
+                )
+        db.session.commit()
+
+    return jsonify({"message": "Activity recorded", "recorded": recorded, "total_messages": last_count}), 200
 
 
 @observer_bp.route("/observer/confirm", methods=["POST"])
@@ -620,35 +667,44 @@ def log_messages():
         )
         db.session.add(record)
 
-    # Update GuildMember.last_message_at for each unique author
-    # Create GuildMember row if it doesn't exist yet (common in large guilds)
+    # Update GuildMember.last_message_at in one bulk query per batch
     now = datetime.utcnow()
-    seen = set()
+    authors = {}
     for msg in messages:
         guild_id = sanitize_str(msg.get("guild_id", ""), 50)
         discord_id = sanitize_str(msg.get("discord_id", ""), 50)
         if not guild_id or not discord_id:
             continue
-        key = (guild_id, discord_id)
-        if key not in seen:
-            seen.add(key)
-            member = GuildMember.query.filter_by(
-                guild_id=guild_id, member_id=discord_id
-            ).first()
-            if member:
-                member.last_message_at = now
-            else:
-                member = GuildMember(
-                    guild_id=guild_id,
-                    member_id=discord_id,
-                    name=sanitize_str(msg.get("name", "Unknown"), 200),
-                    is_online=False,
-                    status="offline",
-                    last_message_at=now,
-                )
-                db.session.add(member)
+        authors[(guild_id, discord_id)] = sanitize_str(msg.get("name", "Unknown"), 200)
 
-    db.session.commit()
+    if authors:
+        with _guild_member_lock:
+            existing_members = {
+                (m.guild_id, m.member_id): m
+                for m in GuildMember.query.filter(
+                    tuple_(GuildMember.guild_id, GuildMember.member_id).in_(
+                        list(authors.keys())
+                    )
+                ).all()
+            }
+            for (guild_id, discord_id), author_name in authors.items():
+                member = existing_members.get((guild_id, discord_id))
+                if member:
+                    member.last_message_at = now
+                else:
+                    db.session.add(
+                        GuildMember(
+                            guild_id=guild_id,
+                            member_id=discord_id,
+                            name=author_name,
+                            is_online=False,
+                            status="offline",
+                            last_message_at=now,
+                        )
+                    )
+            db.session.commit()
+    else:
+        db.session.commit()
     return jsonify({"message": f"{len(messages)} messages logged"}), 201
 
 
@@ -918,91 +974,92 @@ def receive_guild_scan():
         )
         db.session.add(role)
 
-    # Upsert members — preserve existing rows, update in place
-    existing_members = {
-        m.member_id: m for m in GuildMember.query.filter_by(guild_id=guild_id).all()
-    }
-    scanned_ids = set()
-    for m in data.get("members", []):
-        if not m.get("member_id") or not m.get("name"):
-            continue
-        member_id = m["member_id"]
-        scanned_ids.add(member_id)
-        if member_id in existing_members:
-            member = existing_members[member_id]
-            member.name = sanitize_str(m.get("name", ""), 200)
-            member.display_name = sanitize_str(m.get("display_name"), 200)
-            member.is_bot = m.get("is_bot", False)
-            member.is_owner = m.get("is_owner", False)
-            member.is_staff = m.get("is_staff", False)
-            member.role_ids = m.get("role_ids")
-            member.top_role_position = m.get("top_role_position", 0)
-            member.is_online = m.get("is_online", False)
-            member.status = m.get("status", "offline")
-            member.activity_name = m.get("activity_name")
-            member.activity_type = m.get("activity_type")
-            if m.get("joined_at"):
-                member.joined_at = datetime.fromisoformat(m["joined_at"])
-        else:
-            member = GuildMember(
+    # Upsert members — preserve existing rows, update in place under member lock
+    with _guild_member_lock:
+        existing_members = {
+            m.member_id: m for m in GuildMember.query.filter_by(guild_id=guild_id).all()
+        }
+        scanned_ids = set()
+        for m in data.get("members", []):
+            if not m.get("member_id") or not m.get("name"):
+                continue
+            member_id = m["member_id"]
+            scanned_ids.add(member_id)
+            if member_id in existing_members:
+                member = existing_members[member_id]
+                member.name = sanitize_str(m.get("name", ""), 200)
+                member.display_name = sanitize_str(m.get("display_name"), 200)
+                member.is_bot = m.get("is_bot", False)
+                member.is_owner = m.get("is_owner", False)
+                member.is_staff = m.get("is_staff", False)
+                member.role_ids = m.get("role_ids")
+                member.top_role_position = m.get("top_role_position", 0)
+                member.is_online = m.get("is_online", False)
+                member.status = m.get("status", "offline")
+                member.activity_name = m.get("activity_name")
+                member.activity_type = m.get("activity_type")
+                if m.get("joined_at"):
+                    member.joined_at = datetime.fromisoformat(m["joined_at"])
+            else:
+                member = GuildMember(
+                    guild_id=guild_id,
+                    member_id=member_id,
+                    name=sanitize_str(m.get("name", ""), 200),
+                    display_name=sanitize_str(m.get("display_name"), 200),
+                    joined_at=datetime.fromisoformat(m["joined_at"])
+                    if m.get("joined_at")
+                    else None,
+                    is_bot=m.get("is_bot", False),
+                    is_owner=m.get("is_owner", False),
+                    is_staff=m.get("is_staff", False),
+                    role_ids=m.get("role_ids"),
+                    top_role_position=m.get("top_role_position", 0),
+                    is_online=m.get("is_online", False),
+                    status=m.get("status", "offline"),
+                    activity_name=m.get("activity_name"),
+                    activity_type=m.get("activity_type"),
+                )
+            db.session.add(member)
+
+        # Upsert channels
+        GuildChannel.query.filter_by(guild_id=guild_id).delete()
+        for ch in data.get("channels", []):
+            if not ch.get("channel_id"):
+                continue
+            channel = GuildChannel(
                 guild_id=guild_id,
-                member_id=member_id,
-                name=sanitize_str(m.get("name", ""), 200),
-                display_name=sanitize_str(m.get("display_name"), 200),
-                joined_at=datetime.fromisoformat(m["joined_at"])
-                if m.get("joined_at")
-                else None,
-                is_bot=m.get("is_bot", False),
-                is_owner=m.get("is_owner", False),
-                is_staff=m.get("is_staff", False),
-                role_ids=m.get("role_ids"),
-                top_role_position=m.get("top_role_position", 0),
-                is_online=m.get("is_online", False),
-                status=m.get("status", "offline"),
-                activity_name=m.get("activity_name"),
-                activity_type=m.get("activity_type"),
+                channel_id=sanitize_str(ch.get("channel_id", ""), 50),
+                name=sanitize_str(ch.get("name", ""), 200),
+                topic=sanitize_str(ch.get("topic"), 500),
+                channel_type=sanitize_str(ch.get("channel_type", "text"), 50),
+                category=sanitize_str(ch.get("category"), 200),
+                position=ch.get("position", 0),
+                is_public=ch.get("is_public", True),
             )
-        db.session.add(member)
+            db.session.add(channel)
 
-    # Upsert channels
-    GuildChannel.query.filter_by(guild_id=guild_id).delete()
-    for ch in data.get("channels", []):
-        if not ch.get("channel_id"):
-            continue
-        channel = GuildChannel(
-            guild_id=guild_id,
-            channel_id=sanitize_str(ch.get("channel_id", ""), 50),
-            name=sanitize_str(ch.get("name", ""), 200),
-            topic=sanitize_str(ch.get("topic"), 500),
-            channel_type=sanitize_str(ch.get("channel_type", "text"), 50),
-            category=sanitize_str(ch.get("category"), 200),
-            position=ch.get("position", 0),
-            is_public=ch.get("is_public", True),
-        )
-        db.session.add(channel)
+        # Upsert AutoMod rules
+        AutoModRule.query.filter_by(guild_id=guild_id).delete()
+        for ar in data.get("automod_rules", []):
+            if not ar.get("rule_id"):
+                continue
+            rule = AutoModRule(
+                guild_id=guild_id,
+                rule_id=sanitize_str(ar.get("rule_id", ""), 50),
+                name=sanitize_str(ar.get("name", ""), 200),
+                creator_id=sanitize_str(ar.get("creator_id"), 50),
+                creator_name=sanitize_str(ar.get("creator_name"), 100),
+                trigger_type=sanitize_str(ar.get("trigger_type", "unknown"), 50),
+                trigger_text=sanitize_str(ar.get("trigger_text"), 500),
+                action_type=sanitize_str(ar.get("action_type", "unknown"), 50),
+                enabled=ar.get("enabled", True),
+                exempt_roles=sanitize_str(ar.get("exempt_roles"), 500),
+                exempt_channels=sanitize_str(ar.get("exempt_channels"), 500),
+                alert_channel_id=sanitize_str(ar.get("alert_channel_id"), 50),
+            )
+            db.session.add(rule)
 
-    # Upsert AutoMod rules
-    AutoModRule.query.filter_by(guild_id=guild_id).delete()
-    for ar in data.get("automod_rules", []):
-        if not ar.get("rule_id"):
-            continue
-        rule = AutoModRule(
-            guild_id=guild_id,
-            rule_id=sanitize_str(ar.get("rule_id", ""), 50),
-            name=sanitize_str(ar.get("name", ""), 200),
-            creator_id=sanitize_str(ar.get("creator_id"), 50),
-            creator_name=sanitize_str(ar.get("creator_name"), 100),
-            trigger_type=sanitize_str(ar.get("trigger_type", "unknown"), 50),
-            trigger_text=sanitize_str(ar.get("trigger_text"), 500),
-            action_type=sanitize_str(ar.get("action_type", "unknown"), 50),
-            enabled=ar.get("enabled", True),
-            exempt_roles=sanitize_str(ar.get("exempt_roles"), 500),
-            exempt_channels=sanitize_str(ar.get("exempt_channels"), 500),
-            alert_channel_id=sanitize_str(ar.get("alert_channel_id"), 50),
-        )
-        db.session.add(rule)
-
-    db.session.commit()
+        db.session.commit()
 
     logger.info(
         f"[Observer API] Guild scan stored: {guild.name} — {guild.staff_count} staff, {guild.member_count} members, {len(data.get('channels', []))} channels, {len(data.get('automod_rules', []))} automod rules"
@@ -1159,50 +1216,60 @@ def receive_presence():
     updated = 0
     created = 0
 
+    coalesced = {}
     for p in updates:
         guild_id = sanitize_str(p.get("guild_id"), 50)
         member_id = sanitize_str(p.get("member_id"), 50)
         if not guild_id or not member_id:
             continue
+        coalesced[(guild_id, member_id)] = p
 
-        member = GuildMember.query.filter_by(
-            guild_id=guild_id, member_id=member_id
-        ).first()
-        if member:
-            member.is_online = p.get("is_online", False)
-            member.status = p.get("status", "offline")
-            member.last_seen_online = (
-                now if p.get("is_online", False) else member.last_seen_online
-            )
-            member.activity_name = p.get("activity_name")
-            member.activity_type = p.get("activity_type")
-            if p.get("name"):
-                member.name = sanitize_str(p["name"], 200)
-            if p.get("display_name"):
-                member.display_name = sanitize_str(p["display_name"], 200)
-            if p.get("joined_at"):
-                try:
-                    member.joined_at = datetime.fromisoformat(p["joined_at"])
-                except (ValueError, TypeError):
-                    pass
-            updated += 1
-        else:
-            member = GuildMember(
-                guild_id=guild_id,
-                member_id=member_id,
-                name=sanitize_str(p.get("name", "Unknown"), 200),
-                display_name=sanitize_str(p.get("display_name"), 200),
-                is_bot=p.get("is_bot", False),
-                is_online=p.get("is_online", False),
-                status=p.get("status", "offline"),
-                last_seen_online=now if p.get("is_online", False) else None,
-                activity_name=p.get("activity_name"),
-                activity_type=p.get("activity_type"),
-            )
-            created += 1
-        db.session.add(member)
-
-    db.session.commit()
+    if coalesced:
+        with _guild_member_lock:
+            existing_map = {
+                (m.guild_id, m.member_id): m
+                for m in GuildMember.query.filter(
+                    tuple_(GuildMember.guild_id, GuildMember.member_id).in_(
+                        list(coalesced.keys())
+                    )
+                ).all()
+            }
+            for (guild_id, member_id), p in coalesced.items():
+                member = existing_map.get((guild_id, member_id))
+                if member:
+                    member.is_online = p.get("is_online", False)
+                    member.status = p.get("status", "offline")
+                    member.last_seen_online = (
+                        now if p.get("is_online", False) else member.last_seen_online
+                    )
+                    member.activity_name = p.get("activity_name")
+                    member.activity_type = p.get("activity_type")
+                    if p.get("name"):
+                        member.name = sanitize_str(p["name"], 200)
+                    if p.get("display_name"):
+                        member.display_name = sanitize_str(p["display_name"], 200)
+                    if p.get("joined_at"):
+                        try:
+                            member.joined_at = datetime.fromisoformat(p["joined_at"])
+                        except (ValueError, TypeError):
+                            pass
+                    updated += 1
+                else:
+                    member = GuildMember(
+                        guild_id=guild_id,
+                        member_id=member_id,
+                        name=sanitize_str(p.get("name", "Unknown"), 200),
+                        display_name=sanitize_str(p.get("display_name"), 200),
+                        is_bot=p.get("is_bot", False),
+                        is_online=p.get("is_online", False),
+                        status=p.get("status", "offline"),
+                        last_seen_online=now if p.get("is_online", False) else None,
+                        activity_name=p.get("activity_name"),
+                        activity_type=p.get("activity_type"),
+                    )
+                    created += 1
+                    db.session.add(member)
+            db.session.commit()
     logger.info(f"[Presence API] {updated} updated, {created} created")
     return jsonify({"updated": updated, "created": created}), 200
 
@@ -1500,7 +1567,7 @@ def cleanup_old_messages():
         MentionRecord.created_at < cutoff
     ).delete()
     deleted_refs = 0
-    ref_days = int(data.get("message_ref_days", 14))
+    ref_days = int(data.get("message_ref_days", 35))
     ref_days = max(3, min(60, ref_days))
     ref_cutoff = datetime.utcnow() - timedelta(days=ref_days)
     deleted_refs = MessageRef.query.filter(
@@ -1842,21 +1909,23 @@ def compute_behavior_metrics_route():
             day = date(y, m, d)
         except ValueError:
             return jsonify({"error": "Invalid date, expected YYYY-MM-DD"}), 400
-    result = compute_behavior_metrics(day=day)
-    day = date.fromisoformat(result["date"])
-    if not UserBehaviorState.query.first():
-        result["state_backfilled"] = backfill_user_state()
-    state_catch_up = catch_up_user_state(through_day=day)
-    result["state_updated"] = state_catch_up["folded"]
-    result["state_catch_up"] = state_catch_up
-    result["guild_metrics"] = compute_guild_metrics_daily(day)
-    result["guild_metrics_catch_up"] = catch_up_guild_metrics_daily(through_day=day)
-    if not BehaviorMetricsRollup.query.first():
-        result["rollups_backfilled"] = backfill_behavior_metrics_rollups()
-    else:
-        result["rollups"] = catch_up_rollups(through_day=day)
-    result["leave_erasure"] = erase_departed_members()
-    return jsonify(result), 200
+    with _compute_lock:
+        _acquire_pg_advisory_lock(1001)
+        result = compute_behavior_metrics(day=day)
+        day = date.fromisoformat(result["date"])
+        if not UserBehaviorState.query.first():
+            result["state_backfilled"] = backfill_user_state()
+        state_catch_up = catch_up_user_state(through_day=day)
+        result["state_updated"] = state_catch_up["folded"]
+        result["state_catch_up"] = state_catch_up
+        result["guild_metrics"] = compute_guild_metrics_daily(day)
+        result["guild_metrics_catch_up"] = catch_up_guild_metrics_daily(through_day=day)
+        if not BehaviorMetricsRollup.query.first():
+            result["rollups_backfilled"] = backfill_behavior_metrics_rollups()
+        else:
+            result["rollups"] = catch_up_rollups(through_day=day)
+        result["leave_erasure"] = erase_departed_members()
+        return jsonify(result), 200
 
 
 @observer_bp.route("/observer/recompute-pair-scores", methods=["POST"])
@@ -2090,6 +2159,16 @@ def scan_burnout_risks():
 # ─────────────────────────────────────────────
 
 
+def run_serialized_retrain(days=30, min_msgs=10, trigger="manual"):
+    """Run train_all under an in-process + PostgreSQL advisory lock and persist schedule timestamp."""
+    with _retrain_lock:
+        _acquire_pg_advisory_lock(1002)
+        results = ml_engine.train_all(days=days, min_msgs=min_msgs)
+        consume_retrain_request()
+        set_app_state("last_weekly_retrain_at", datetime.utcnow().isoformat())
+        return results
+
+
 @observer_bp.route("/observer/ml/retrain", methods=["POST"])
 @require_api_key
 def ml_retrain():
@@ -2097,9 +2176,8 @@ def ml_retrain():
     data = request.json or {}
     days = int(data.get("days", 30))
     min_msgs = int(data.get("min_msgs", 10))
-    results = ml_engine.train_all(days=days, min_msgs=min_msgs)
-    # Consume the correction-triggered retrain flag if present
-    consume_retrain_request()
+    trigger = str(data.get("trigger", "api"))
+    results = run_serialized_retrain(days=days, min_msgs=min_msgs, trigger=trigger)
     return jsonify(results)
 
 
@@ -2380,14 +2458,23 @@ def ml_health():
 @observer_bp.route("/observer/ml/pending-retrain", methods=["GET"])
 @require_api_key
 def ml_pending_retrain():
-    """Check if a correction-triggered retrain is pending."""
+    """Check if a correction-triggered or weekly scheduled retrain is pending."""
     if os.path.exists(_RETRAIN_FLAG_FILE):
         try:
             with open(_RETRAIN_FLAG_FILE) as f:
                 ts = f.read().strip()
-            return jsonify({"pending": True, "requested_at": ts})
+            return jsonify({"pending": True, "reason": "correction_feedback", "requested_at": ts})
         except Exception:
             pass
+    last_weekly = get_app_state("last_weekly_retrain_at")
+    if not last_weekly:
+        return jsonify({"pending": True, "reason": "weekly", "requested_at": None})
+    try:
+        last_dt = datetime.fromisoformat(last_weekly)
+        if datetime.utcnow() - last_dt >= timedelta(days=7):
+            return jsonify({"pending": True, "reason": "weekly", "requested_at": last_weekly})
+    except ValueError:
+        return jsonify({"pending": True, "reason": "weekly", "requested_at": last_weekly})
     return jsonify({"pending": False})
 
 

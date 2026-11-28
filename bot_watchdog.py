@@ -28,6 +28,8 @@ from datetime import datetime
 BASE = os.path.dirname(os.path.abspath(__file__))
 LOG_FILE = os.path.join(BASE, "bot_watchdog.log")
 BOT_LOG = os.path.join(BASE, "skillsync_bot.log")
+BOT_STDOUT_LOG = os.path.join(BASE, "bot_stdout.log")
+MAX_STDOUT_LOG_BYTES = 5 * 1024 * 1024
 VENV_PYTHON = os.path.join(BASE, ".venv", "Scripts", "python.exe")
 HEARTBEAT_FILE = os.path.join(BASE, ".bot_heartbeat")
 
@@ -155,15 +157,34 @@ def main():
             continue
 
         # ponytail: drain the stdout/stderr pipe so the child process never
-        # blocks on a write.  Without this, the 4KB pipe buffer fills up
-        # after ~60min of print() output and freezes the event loop.
+        # blocks on a write, while preserving tracebacks in bot_stdout.log.
         def _drain_pipe(stream):
+            out_fh = None
+            try:
+                if os.path.exists(BOT_STDOUT_LOG) and os.path.getsize(BOT_STDOUT_LOG) > MAX_STDOUT_LOG_BYTES:
+                    rotated = BOT_STDOUT_LOG + ".1"
+                    if os.path.exists(rotated):
+                        os.remove(rotated)
+                    os.rename(BOT_STDOUT_LOG, rotated)
+                out_fh = open(BOT_STDOUT_LOG, "ab")
+            except Exception:
+                out_fh = None
             try:
                 for line in iter(stream.readline, b""):
-                    pass  # discard — bot already logs to skillsync_bot.log
+                    if out_fh is not None:
+                        try:
+                            out_fh.write(line)
+                            out_fh.flush()
+                        except Exception:
+                            pass
             except Exception:
                 pass
             finally:
+                if out_fh is not None:
+                    try:
+                        out_fh.close()
+                    except Exception:
+                        pass
                 try:
                     stream.close()
                 except Exception:

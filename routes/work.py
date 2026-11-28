@@ -127,9 +127,6 @@ def _upsert_task(external_id, source, worker_id, data):
                 key = "task_completed_late"
 
             task.completed_at = now
-            task.is_early = key == "task_completed_early"
-            task.is_late = key == "task_completed_late"
-            task.priority_at_completion = task.priority
 
             reason = f"Task completed: {task.title}"
             result = award_work_points(worker_id, key, task=task, note=reason)

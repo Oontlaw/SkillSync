@@ -110,6 +110,13 @@ def award_work_points(
     if reason_key == "task_missed":
         _check_repeated_misses(worker_id)
 
+    db.session.flush()
+    worker.score = (
+        db.session.query(func.sum(ScoreLog.change))
+        .filter(ScoreLog.worker_id == worker_id)
+        .scalar()
+        or 0.0
+    )
     db.session.commit()
 
     return {
@@ -132,7 +139,7 @@ def _check_repeated_misses(worker_id: int):
         .filter(
             ScoreLog.worker_id == worker_id,
             ScoreLog.source == "work_engine",
-            ScoreLog.reason.like("%Missed%"),
+            ScoreLog.reason.ilike("%missed%"),
             ScoreLog.created_at >= thirty_days_ago,
         )
         .scalar()

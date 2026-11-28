@@ -67,12 +67,15 @@ def award_points(
         admin_correction=False
     )
     db.session.add(log)
+    db.session.flush()
+    new_total = _compute_score(worker_id)
+    worker.score = new_total
     db.session.commit()
 
     return {
         'worker': worker.name,
         'change': points,
-        'new_score': _compute_score(worker_id),
+        'new_score': new_total,
         'reason': reason_text
     }
 
@@ -106,6 +109,7 @@ def correct_case(
     worker = db.session.get(Worker, log.worker_id)
     original = log.change
     log.change = new_change
+    log.admin_correction = True
 
     correction = AdminCorrection(
         worker_id=log.worker_id,
@@ -115,6 +119,10 @@ def correct_case(
         corrected_by=admin_name
     )
     db.session.add(correction)
+    db.session.flush()
+    new_total = _compute_score(log.worker_id)
+    if worker:
+        worker.score = new_total
     db.session.commit()
 
     return {
@@ -122,7 +130,7 @@ def correct_case(
         'case_id': case_id,
         'original': original,
         'new_change': new_change,
-        'new_score': _compute_score(log.worker_id),
+        'new_score': new_total,
         'corrected_by': admin_name
     }
 

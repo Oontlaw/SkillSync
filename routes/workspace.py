@@ -433,10 +433,13 @@ def workspace_dashboard():
 def workspace_workers():
     org_id = session["ws_org_id"]
     org_name = session["ws_org_name"]
+    from scoring import _compute_all_scores
+
     identities = WorkerIdentity.query.filter_by(org_id=org_id, is_active=True).all()
     worker_ids = [i.worker_id for i in identities if i.worker_id]
     workers = Worker.query.filter(Worker.id.in_(worker_ids)).all() if worker_ids else []
     worker_map = {w.id: w for w in workers}
+    score_map = _compute_all_scores() if worker_ids else {}
     rows = []
     for ident in identities:
         w = worker_map.get(ident.worker_id)
@@ -447,7 +450,7 @@ def workspace_workers():
                 "task_count": Task.query.filter_by(worker_id=ident.worker_id).count()
                 if ident.worker_id
                 else 0,
-                "score": w.score if w else None,
+                "score": score_map.get(ident.worker_id, w.score) if w else None,
             }
         )
     return render_template("workspace_workers.html", rows=rows, org_name=org_name)
@@ -748,36 +751,46 @@ def workspace_task_update(task_id):
     task.status = new_status
 
     if new_status == "completed" and old_status != "completed":
-        task.completed_at = datetime.utcnow()
-        if task.due_at and datetime.utcnow() > task.due_at:
-            pts = 5.0
-            reason = f"Task completed late: {task.title}"
-        else:
-            pts = 10.0
+        now = datetime.utcnow()
+        task.completed_at = now
+        if not task.due_at:
+            key = "task_completed_on_time"
             reason = f"Task completed on time: {task.title}"
-        task.points_awarded = pts
-        from scoring import award_points
+        elif now <= task.due_at:
+            if (task.due_at - now).total_seconds() > 86400:
+                key = "task_completed_early"
+                reason = f"Task completed early: {task.title}"
+            else:
+                key = "task_completed_on_time"
+                reason = f"Task completed on time: {task.title}"
+        else:
+            key = "task_completed_late"
+            reason = f"Task completed late: {task.title}"
 
-        award_points(
+        from work_engine.scoring import award_work_points
+
+        res = award_work_points(
             task.worker_id,
-            "task_completed_late" if pts == 5.0 else "task_completed_on_time",
+            key,
+            task=task,
             source="work_engine",
-            custom_points=pts,
             note=reason,
+            org_id=org_id,
         )
+        task.points_awarded = res.get("change", 0)
 
     elif new_status == "missed" and old_status != "missed":
-        pts = -15.0
-        task.points_awarded = pts
-        from scoring import award_points
+        from work_engine.scoring import award_work_points
 
-        award_points(
+        res = award_work_points(
             task.worker_id,
             "task_missed",
+            task=task,
             source="work_engine",
-            custom_points=pts,
             note=f"Task missed: {task.title}",
+            org_id=org_id,
         )
+        task.points_awarded = res.get("change", 0)
 
     db.session.commit()
 
@@ -945,15 +958,11 @@ def workspace_work_review_action(log_id):
         log.admin_correction = True
         db.session.commit()
 
-        # Fire retrain signal (fire and forget)
+        # Signal retrain directly (in-process, avoids self-HTTP deadlock)
         try:
-            api_key = os.getenv("API_KEY", "")
-            requests.post(
-                "http://localhost:5000/api/observer/ml/request-retrain",
-                headers={"Authorization": f"Bearer {api_key}"},
-                json={},
-                timeout=2,
-            )
+            from routes.observer import _set_retrain_flag
+
+            _set_retrain_flag()
         except Exception:
             pass
 
@@ -1564,15 +1573,11 @@ def workspace_override_correct():
     except Exception:
         pass
 
-    # Fire retrain signal (fire and forget)
+    # Signal retrain directly (in-process, avoids self-HTTP deadlock)
     try:
-        api_key = os.getenv("API_KEY", "")
-        requests.post(
-            "http://localhost:5000/api/observer/ml/request-retrain",
-            headers={"Authorization": f"Bearer {api_key}"},
-            json={},
-            timeout=2,
-        )
+        from routes.observer import _set_retrain_flag
+
+        _set_retrain_flag()
     except Exception:
         pass
 
@@ -1583,17 +1588,10 @@ def workspace_override_correct():
 @ws_admin_required
 def workspace_override_retrain():
     try:
-        api_key = os.getenv("API_KEY", "")
-        r = requests.post(
-            "http://localhost:5000/api/observer/ml/retrain",
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json={"trigger": "workspace_admin"},
-            timeout=120,
-        )
-        return jsonify({"ok": True, "status": r.status_code})
+        from routes.observer import run_serialized_retrain
+
+        results = run_serialized_retrain(trigger="workspace_admin")
+        return jsonify({"ok": True, "status": 200, "results": results})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 

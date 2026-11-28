@@ -225,15 +225,11 @@ def correct_score():
         admin_name=admin_name,
     )
 
-    # Fire-and-forget: signal ML retrain (admin correction → feedback loop)
-    api_key = os.getenv("API_KEY", "")
+    # Signal ML retrain directly (admin correction → feedback loop)
     try:
-        requests.post(
-            f"http://localhost:5000/api/observer/ml/request-retrain",
-            headers={"Authorization": f"Bearer {api_key}"},
-            json={"trigger": "admin_correction"},
-            timeout=2,
-        )
+        from routes.observer import _set_retrain_flag
+
+        _set_retrain_flag()
     except Exception:
         pass
 

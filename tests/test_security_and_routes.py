@@ -271,7 +271,7 @@ def test_workspace_task_update_awards_points(app, client, csrf_headers):
         from database import ScoreLog as SL
 
         log = SL.query.filter_by(worker_id=1).first()
-        assert log is not None and log.change == 10.0
+        assert log is not None and log.change == 15.0
 
 
 def test_profiling_tables_ttl_purge(app, client):
@@ -465,7 +465,8 @@ def test_worker_profiling_off_banner(app, client):
 
     with app.app_context():
         worker = add_guild_worker('1', '100', 'Quiet Worker')
-        db.session.add(GuildMember(guild_id='1', member_id='100', name='Quiet Worker', consent_optin=False))
+        member = GuildMember.query.filter_by(guild_id='1', member_id='100').one()
+        member.consent_optin = False
         db.session.commit()
         worker_id = worker.id
     login_discord(client, ['1'])

@@ -15,6 +15,7 @@ from bot_core.config import (
     HEARTBEAT_GUILD_ID,
     HEARTBEAT_INTERVAL_MINUTES,
     JOIN_EVENT_RETENTION_DAYS,
+    MESSAGE_REF_RETENTION_DAYS,
     MESSAGE_RETENTION_DAYS,
     PING_RETENTION_DAYS,
     VOICE_RETENTION_DAYS,
@@ -24,6 +25,7 @@ from bot_core.config import (
 from bot_core.logging import log
 from bot_core.scanner import scan_guild
 from bot_core.state import (  # re-exported for other modules
+    flush_activity_buffer,
     flush_join_buffer,
     flush_join_leave_buffer,
     flush_member_presence_buffer,
@@ -36,12 +38,14 @@ from bot_core.state import (  # re-exported for other modules
     flush_voice_buffer,
 )
 from database import Task, Worker, WorkerIdentity, db
-from scoring import award_points
+from work_engine.scoring import award_work_points
 from work_engine.connector_jira import is_configured, map_issue_to_task, poll_issues
 
 _bot = None
 _last_heartbeat = -9999999999  # fire immediately on first check
 _reversed_actions_first_run = True
+_behavior_metrics_first_run = True
+_rescan_guilds_first_run = True
 
 # ponytail: _http_hit counter tracks how many api_post/api_get calls are in-flight.
 # Helps diagnose thread pool saturation in FLUSH SLOW output.
@@ -203,6 +207,7 @@ async def flush_all_buffers():
         # in the SLOW log includes them — negligible volume)
         await flush_ping_buffer()
         await flush_message_ref_buffer()
+        await flush_activity_buffer()
         await _maybe_heartbeat()
         _end = _time.monotonic()
 
@@ -404,11 +409,15 @@ async def _check_reversed_actions_body():
             timeout=10,
         )
         if resp and resp.get("pending"):
-            print(f"[Observer] Correction-triggered retrain pending...")
+            reason = resp.get("reason") or "correction_feedback"
+            print(f"[Observer] Retrain pending ({reason})...")
             try:
-                await asyncio.wait_for(api_post("/observer/ml/retrain", {"trigger": "correction_feedback"}), timeout=30)
+                await asyncio.wait_for(
+                    api_post("/observer/ml/retrain", {"trigger": reason}, timeout=120),
+                    timeout=125,
+                )
             except asyncio.TimeoutError:
-                print("[Observer] Correction retrain timed out")
+                print("[Observer] Pending retrain timed out")
     except asyncio.TimeoutError:
         print("[Observer] Retrain check timed out")
     except Exception as e:
@@ -434,23 +443,16 @@ async def _check_reversed_actions_body():
                     f"[Observer] Anomaly precision {resp.get('precision_pct')}% below 50%, triggering retrain..."
                 )
                 try:
-                    await asyncio.wait_for(api_post("/observer/ml/retrain", {"trigger": "low_precision"}), timeout=30)
+                    await asyncio.wait_for(
+                        api_post("/observer/ml/retrain", {"trigger": "low_precision"}, timeout=120),
+                        timeout=125,
+                    )
                 except asyncio.TimeoutError:
                     print("[Observer] Low-precision retrain timed out")
     except asyncio.TimeoutError:
         print("[Observer] Precision check timed out")
     except Exception as e:
         print(f"[Observer] Precision check error: {e}")
-
-    # Weekly ML model retrain (168 hours = 7 days)
-    val = bot_state.inc_ml_retrain_counter()
-    if val >= 168:
-        bot_state.set_ml_retrain_counter(0)
-        print(f"[Observer] Weekly ML retrain triggered...")
-        try:
-            await asyncio.wait_for(api_post("/observer/ml/retrain", {"trigger": "weekly"}), timeout=30)
-        except asyncio.TimeoutError:
-            print("[Observer] Weekly retrain timed out")
 
 
 @tasks.loop(hours=24)
@@ -476,8 +478,12 @@ async def backup_loop():
 @tasks.loop(hours=24)
 async def behavior_metrics_loop():
     """Compute the daily per-user behavior-metric rollup (yesterday)."""
+    global _behavior_metrics_first_run
+    if _behavior_metrics_first_run:
+        _behavior_metrics_first_run = False
+        return  # message_cleanup_loop already runs compute at startup
     try:
-        resp = await api_post("/observer/behavior-metrics/compute", {})
+        resp = await api_post("/observer/behavior-metrics/compute", {}, timeout=120)
         if resp:
             print(
                 f"[BehaviorMetrics] {resp.get('users', 0)} user rows for {resp.get('date')}"
@@ -496,7 +502,7 @@ async def message_cleanup_loop():
         ("/observer/ml/retrain", {"trigger": "pre_cleanup"}),
     ):
         try:
-            response = await api_post(endpoint, payload)
+            response = await api_post(endpoint, payload, timeout=120)
             if response is None:
                 log(f"[Cleanup] Skipping raw cleanup: pre-cleanup job failed ({endpoint})")
                 return
@@ -508,6 +514,7 @@ async def message_cleanup_loop():
             "/observer/cleanup",
             {
                 "retention_days": MESSAGE_RETENTION_DAYS,
+                "message_ref_days": MESSAGE_REF_RETENTION_DAYS,
                 "ping_retention_days": PING_RETENTION_DAYS,
                 "voice_retention_days": VOICE_RETENTION_DAYS,
                 "join_event_retention_days": JOIN_EVENT_RETENTION_DAYS,
@@ -519,6 +526,11 @@ async def message_cleanup_loop():
             )
     except Exception as e:
         print(f"[Cleanup] Error: {e}")
+
+
+@message_cleanup_loop.before_loop
+async def _cleanup_before_loop():
+    await asyncio.sleep(15)  # let startup scans & initial flushes finish first
 
 
 @tasks.loop(minutes=5)
@@ -641,18 +653,24 @@ async def jira_poll_loop():
                     "completed",
                     "missed",
                 ):
+                    now = datetime.utcnow()
                     if existing.status == "completed":
+                        existing.completed_at = now
                         due = existing.due_at
-                        now = datetime.utcnow()
-                        key = (
-                            "task_completed_on_time"
-                            if not due or now <= due
-                            else "task_completed_late"
-                        )
+                        if not due or now <= due:
+                            key = (
+                                "task_completed_early"
+                                if due and (due - now).total_seconds() > 86400
+                                else "task_completed_on_time"
+                            )
+                        else:
+                            key = "task_completed_late"
                     else:
                         key = "task_missed"
                     note = f"Task {key.replace('task_', '').replace('_', ' ')}: {existing.title}"
-                    result = award_points(worker.id, key, source="jira", note=note)
+                    result = award_work_points(
+                        worker.id, key, task=existing, source="jira", note=note
+                    )
                     existing.points_awarded = result.get("change", 0)
             else:
                 task = Task(
@@ -791,6 +809,10 @@ async def forecast_logging_loop():
 @tasks.loop(hours=6)
 async def rescan_guilds_loop():
     """Re-scan all guilds every 6 hours to refresh online counts, members, and staff lists."""
+    global _rescan_guilds_first_run
+    if _rescan_guilds_first_run:
+        _rescan_guilds_first_run = False
+        return  # handle_ready already scans all guilds on startup
     if not _bot:
         return
     print(

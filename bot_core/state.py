@@ -81,6 +81,9 @@ message_buffer = []
 # ── Presence change buffer ──
 presence_buffer = []
 
+# ── Staff activity buffer ──
+activity_buffer = []
+
 # ── Member join buffer ──
 join_buffer = []
 
@@ -161,21 +164,27 @@ async def flush_message_buffer():
 
 
 async def flush_presence_buffer():
-    """Send buffered presence updates to the API."""
-    if not presence_buffer:
+    """Legacy presence buffer — drained in place (member_presence_buffer carries full updates)."""
+    if presence_buffer:
+        del presence_buffer[:]
+
+
+async def flush_activity_buffer():
+    """Send buffered staff activity events to the API."""
+    if not activity_buffer:
         return
-    batch = presence_buffer[:]
-    del presence_buffer[:]  # in-place clear: imported references stay valid
+    batch = activity_buffer[:]
+    del activity_buffer[:]
     try:
-        result = await api_post("/observer/presence", {"updates": batch})
+        result = await api_post("/observer/activity", batch)
         if result is not None:
-            log(f"FLUSHED {len(batch)} presence updates")
+            log(f"FLUSHED {len(batch)} staff activity events")
         else:
-            presence_buffer[:0] = batch  # restore for retry
-            log(f"FLUSH FAILED {len(batch)} presence updates (API returned None)")
+            activity_buffer[:0] = batch
+            log(f"FLUSH FAILED {len(batch)} staff activity events (API returned None)")
     except Exception as e:
-        presence_buffer[:0] = batch
-        log(f"FLUSH FAILED {len(batch)} presence updates: {e}")
+        activity_buffer[:0] = batch
+        log(f"FLUSH FAILED {len(batch)} staff activity events: {e}")
 
 
 async def flush_voice_buffer():
