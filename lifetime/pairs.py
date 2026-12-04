@@ -14,7 +14,8 @@ from database import (
     PingEvent,
     db,
 )
-from interactions import _baseline_stats, _group_pairs, _pair_rows, opted_out_members
+from interactions import _baseline_stats, _group_pairs, _pair_rows
+from lifetime.privacy import excluded_members
 
 EDGE_HALF_LIFE_MONTHS = 6.0
 
@@ -98,12 +99,12 @@ def _snapshot_month(month, now=None, replace_existing=True, finalize=False):
         # raw pings were purged; refuse so a direct call cannot delete history
         return {"month": month.isoformat(), "pairs": 0, "skipped": "no_raw_pings"}
     guild_ids = {ping.guild_id for ping in pings}
-    opted_out = opted_out_members(guild_ids)
+    excluded = excluded_members(guild_ids, now=now)
     pings = [
         ping
         for ping in pings
-        if (ping.guild_id, ping.pinger_id) not in opted_out
-        and (ping.guild_id, ping.pingee_id) not in opted_out
+        if (ping.guild_id, ping.pinger_id) not in excluded
+        and (ping.guild_id, ping.pingee_id) not in excluded
     ]
     elapsed_days = (end.date() - month).days
     month_days = max(1, elapsed_days + (end.time() != time.min))
@@ -114,7 +115,7 @@ def _snapshot_month(month, now=None, replace_existing=True, finalize=False):
     for guild_id in {ping.guild_id for ping in pings}:
         guild_pings = [ping for ping in pings if ping.guild_id == guild_id]
         active_days = _active_days(
-            guild_id, start, end, guild_pings, opted_out
+            guild_id, start, end, guild_pings, excluded
         )
         baseline = _baseline_stats(guild_pings)
         for (pair_guild, a_id, b_id), pair_pings in _group_pairs(guild_pings).items():
@@ -232,9 +233,14 @@ def _rebuild_pair_lifetime(current_month, raw_windows):
             )
             db.session.add(lifetime)
 
+        snapshots = sorted(snapshots, key=lambda row: row.month)
         edge_weight = 0.0
         peak = None
         peak_month = None
+        ewma_unaddressed = None
+        ewma_return = None
+        ewma_resp = None
+        prev_unaddr_m = prev_ret_m = prev_resp_m = None
         for snapshot in snapshots:
             age_months = (
                 (current_month.year - snapshot.month.year) * 12
@@ -251,10 +257,42 @@ def _rebuild_pair_lifetime(current_month, raw_windows):
                 peak = snapshot.affinity_score
                 peak_month = snapshot.month
 
+            def _ewma_step(prev_val, prev_month, val, cur_month=snapshot.month):
+                if val is None:
+                    return prev_val, prev_month
+                if prev_val is None or prev_month is None:
+                    return float(val), cur_month
+                gap_m = max(
+                    1,
+                    (cur_month.year - prev_month.year) * 12
+                    + (cur_month.month - prev_month.month),
+                )
+                alpha = 1.0 - math.exp(-math.log(2.0) * gap_m / EDGE_HALF_LIFE_MONTHS)
+                return (1.0 - alpha) * prev_val + alpha * float(val), cur_month
+
+            ewma_unaddressed, prev_unaddr_m = _ewma_step(
+                ewma_unaddressed, prev_unaddr_m, snapshot.unaddressed_rate
+            )
+            ewma_return, prev_ret_m = _ewma_step(
+                ewma_return, prev_ret_m, snapshot.return_rate
+            )
+            ewma_resp, prev_resp_m = _ewma_step(
+                ewma_resp, prev_resp_m, snapshot.median_response_minutes
+            )
+
         lifetime.decayed_edge_weight = edge_weight
         lifetime.lifetime_ping_count = sum(row.sample_size for row in snapshots)
         lifetime.peak_affinity = peak
         lifetime.peak_month = peak_month
+        lifetime.ewma_unaddressed_rate = (
+            round(ewma_unaddressed, 4) if ewma_unaddressed is not None else None
+        )
+        lifetime.ewma_return_rate = (
+            round(ewma_return, 4) if ewma_return is not None else None
+        )
+        lifetime.ewma_median_response_minutes = (
+            round(ewma_resp, 2) if ewma_resp is not None else None
+        )
         raw = raw_windows.get(key, [])
         if raw:
             first = min(ping.created_at for ping in raw)

@@ -162,3 +162,60 @@ def test_behavior_metrics_endpoint(app, client):
         json={"date": "not-a-date"}, headers=auth,
     )
     assert resp.status_code == 400
+
+
+def test_no_ghost_zero_rows_and_day_end_anchoring(app):
+    with app.app_context():
+        day_old = (datetime.utcnow() - timedelta(days=12)).date()
+        day_target = (datetime.utcnow() - timedelta(days=5)).date()
+        t_old = datetime.combine(day_old, datetime.min.time()) + timedelta(hours=14)
+        t_target = datetime.combine(day_target, datetime.min.time()) + timedelta(hours=16)
+
+        db.session.add_all([
+            _ref("A_OLD", t_old, "c1", mid="a1"),
+            _ref("B_ACTIVE", t_target, "c1", mid="b1"),
+            _ref("B_ACTIVE", t_target + timedelta(minutes=10), "c2", mid="b2"),
+        ])
+        db.session.commit()
+
+        # Simulate computing historical target_date 5 days later (`now` shifted forward)
+        res = compute_behavior_metrics(day=day_target, now=datetime.utcnow())
+        assert res["users"] == 1
+        assert BehaviorMetricDaily.query.filter_by(user_id="A_OLD", date=day_target).count() == 0
+
+        b_row = BehaviorMetricDaily.query.filter_by(user_id="B_ACTIVE", date=day_target).one()
+        assert b_row.messages == 2
+        assert b_row.channel_diversity == 1.0
+        extra = json.loads(b_row.extra)
+        assert len(extra["day_hourly_24"]) == 24
+        assert extra["day_hourly_24"][16] == 2
+        assert sum(extra["day_hourly_24"]) == 2
+
+
+def test_message_record_fallback_for_historical_backfill_no_double_count(app):
+    with app.app_context():
+        from database import MessageRecord
+
+        d_old = (datetime.utcnow() - timedelta(days=20)).date()
+        d_new = (datetime.utcnow() - timedelta(days=2)).date()
+        ts_old = datetime.combine(d_old, datetime.min.time()) + timedelta(hours=11)
+        ts_new = datetime.combine(d_new, datetime.min.time()) + timedelta(hours=9)
+
+        # Old date has MessageRecord only; new date has both MessageRef and MessageRecord
+        db.session.add_all([
+            MessageRecord(guild_id=G, discord_id="H1", channel_name="gen", message_length=15, hour_of_day=11, created_at=ts_old),
+            MessageRecord(guild_id=G, discord_id="H1", channel_name="dev", message_length=20, hour_of_day=11, created_at=ts_old + timedelta(minutes=1)),
+            _ref("H2", ts_new, "c1", mid="href1"),
+            MessageRecord(guild_id=G, discord_id="H2", channel_name="gen", message_length=12, hour_of_day=9, created_at=ts_new),
+        ])
+        db.session.commit()
+
+        compute_behavior_metrics(day=d_old)
+        compute_behavior_metrics(day=d_new)
+
+        r_old = BehaviorMetricDaily.query.filter_by(user_id="H1", date=d_old).one()
+        assert r_old.messages == 2
+        assert r_old.channel_diversity == 1.0
+
+        r_new = BehaviorMetricDaily.query.filter_by(user_id="H2", date=d_new).one()
+        assert r_new.messages == 1

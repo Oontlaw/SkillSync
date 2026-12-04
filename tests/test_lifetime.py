@@ -676,3 +676,88 @@ def test_days_since_active_uses_last_updated_date(app):
         db.session.commit()
         assert days_since_active(state, date(2026, 10, 11)) == 10
         assert days_since_active(None, date(2026, 10, 11)) is None
+
+
+def test_silent_rejoin_activity_protects_departed_member_and_watermark_advances(app):
+    with app.app_context():
+        now = datetime.utcnow()
+        today = now.date()
+        day_june = today - timedelta(days=120)
+        day_recent = today - timedelta(days=1)
+
+        db.session.add_all([
+            # Dormant user stopped long ago -> should NOT pin watermark
+            _state_row("u_dormant"),
+            # Departed user WITH post-leave activity -> protected from erasure
+            _leave_event("u_rejoin", "leave", 40),
+            _message("g1", "u_rejoin", now - timedelta(days=5, hours=12), 20),
+            # Departed user WITHOUT post-leave activity -> erased and excluded from catch-up
+            _leave_event("u_gone", "leave", 40),
+            _message("g1", "u_gone", now - timedelta(days=45), 15),
+            _state_row("u_gone"),
+            # Recent activity for active user on yesterday
+            _message("g1", "u_rejoin", datetime.combine(day_recent, datetime.min.time()) + timedelta(hours=10), 25),
+        ])
+        UserBehaviorState.query.filter_by(discord_id="u_dormant").one().last_updated_date = day_june
+        UserBehaviorState.query.filter_by(discord_id="u_gone").one().last_updated_date = day_june
+        db.session.commit()
+
+        erased = erase_departed_members(now=now, grace_days=30)
+        assert erased["erased"] == 1
+        assert erased["members"] == [{"guild_id": "g1", "discord_id": "u_gone"}]
+        assert UserBehaviorState.query.filter_by(discord_id="u_gone").count() == 0
+
+        res = catch_up_user_state(through_day=day_recent, max_days=5)
+        assert day_recent.isoformat() in res["dates"]
+        assert UserBehaviorState.query.filter_by(discord_id="u_gone").count() == 0
+        assert UserBehaviorState.query.filter_by(discord_id="u_rejoin").one().last_updated_date == day_recent
+
+
+def test_guild_metrics_catch_up_fills_earlier_gaps_and_rollups_skip_zero_rows(app):
+    with app.app_context():
+        d0 = date(2026, 9, 10)
+        d1 = date(2026, 9, 11)
+        d2 = date(2026, 9, 12)
+        db.session.add_all([
+            BehaviorMetricDaily(guild_id="g1", user_id="u1", date=d0, messages=4),
+            BehaviorMetricDaily(guild_id="g1", user_id="u1", date=d1, messages=5),
+            BehaviorMetricDaily(guild_id="g1", user_id="u1", date=d2, messages=6),
+            # Legacy zero row shouldn't inflate active_days
+            BehaviorMetricDaily(guild_id="g1", user_id="u_zero", date=d0, messages=0),
+            GuildMetricsDaily(guild_id="g1", date=d2, active_users=1, messages=6),
+        ])
+        db.session.commit()
+
+        guild_res = catch_up_guild_metrics_daily(through_day=d2)
+        assert guild_res["folded"] == 2
+        assert {row.date for row in GuildMetricsDaily.query.all()} == {d0, d1, d2}
+
+        catch_up_rollups(through_day=d2)
+        assert BehaviorMetricsRollup.query.filter_by(user_id="u_zero").count() == 0
+        u1_weekly = BehaviorMetricsRollup.query.filter_by(user_id="u1", period_type="weekly").one()
+        assert u1_weekly.active_days == 3
+
+
+def test_pair_lifetime_populates_ewma_responsiveness(app):
+    with app.app_context():
+        now = datetime(2026, 11, 15, 12)
+        m1 = date(2026, 9, 1)
+        m2 = date(2026, 10, 1)
+        for m, base_dt in ((m1, datetime(2026, 9, 5)), (m2, datetime(2026, 10, 5))):
+            # >= MIN_PAIR_SAMPLE (10) pings from A->B so unaddressed_rate is non-NULL
+            for i in range(10):
+                ts = base_dt + timedelta(hours=i * 6)
+                db.session.add(PingEvent(
+                    guild_id="g1", pinger_id="A", pingee_id="B", channel_id="c1",
+                    message_id=f"{m.isoformat()}-{i}", ping_type="mention",
+                    addressed=bool(i != 0 or m == m1),
+                    first_response_at=(ts + timedelta(minutes=8 if m == m1 else 4)) if (i != 0 or m == m1) else None,
+                    created_at=ts,
+                ))
+        db.session.commit()
+
+        backfill_pair_history(now=now)
+        edge = PairLifetime.query.filter_by(guild_id="g1", pinger_id="A", pingee_id="B").one()
+        assert edge.ewma_median_response_minutes is not None
+        assert 4.0 <= edge.ewma_median_response_minutes <= 8.0
+        assert edge.ewma_unaddressed_rate is not None

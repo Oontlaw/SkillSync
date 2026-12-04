@@ -6,6 +6,7 @@ are therefore not calendar-day averages; read inactivity from
 `last_updated_date` (see `days_since_active`), never from a low mean.
 """
 
+import json
 import logging
 import math
 import os
@@ -25,11 +26,14 @@ from database import (
     UserBehaviorState,
     VoiceActivity,
     db,
+    get_app_state,
+    set_app_state,
 )
-from interactions import opted_out_members
+from lifetime.privacy import excluded_members
 
 EWMA_HALF_LIFE_DAYS = float(os.getenv("LIFETIME_EWMA_HALF_LIFE_DAYS", "30"))
 CATCH_UP_MAX_DAYS = int(os.getenv("LIFETIME_CATCH_UP_MAX_DAYS", "30"))
+USER_STATE_WATERMARK_KEY = "lifetime_user_state_watermark"
 
 logger = logging.getLogger(__name__)
 
@@ -180,10 +184,10 @@ def update_user_state(day, half_life_days=EWMA_HALF_LIFE_DAYS):
     keys = set(daily) | set(message_totals) | set(ping_counts) | set(voice_totals)
     if not keys:
         return 0
-    opted_out = opted_out_members({guild_id for guild_id, _ in keys})
+    excluded = excluded_members({guild_id for guild_id, _ in keys})
     updated = 0
     for guild_id, user_id in keys:
-        if (guild_id, user_id) in opted_out:
+        if (guild_id, user_id) in excluded:
             continue
         state = UserBehaviorState.query.filter_by(
             guild_id=guild_id, discord_id=user_id
@@ -205,6 +209,9 @@ def update_user_state(day, half_life_days=EWMA_HALF_LIFE_DAYS):
             float(metric.voice_hours) if metric is not None else 0.0,
             voice_totals.get((guild_id, user_id), (0.0, None))[0],
         )
+        # Active days only: never fold legacy zero-activity rows into Welford state
+        if messages <= 0 and pings <= 0 and voice_hours <= 0.0:
+            continue
         if state is None:
             state = UserBehaviorState(
                 guild_id=guild_id,
@@ -242,6 +249,16 @@ def update_user_state(day, half_life_days=EWMA_HALF_LIFE_DAYS):
             state.first_seen_at = first_seen
 
         hourly = hourly_counts.get((guild_id, user_id))
+        computed_off_hours = off_hours.get((guild_id, user_id), 0)
+        if not sum(hourly or []) and metric is not None and metric.extra:
+            try:
+                extra_data = json.loads(metric.extra) if isinstance(metric.extra, str) else metric.extra
+                slice_24 = extra_data.get("day_hourly_24") if isinstance(extra_data, dict) else None
+                if isinstance(slice_24, list) and len(slice_24) == 24 and sum(slice_24) > 0:
+                    hourly = [int(v) for v in slice_24]
+                    computed_off_hours = sum(v for h, v in enumerate(hourly) if h < 9 or h >= 17)
+            except (TypeError, ValueError):
+                pass
         hourly_total = sum(hourly or [])
         if hourly_total:
             day_profile = [count / hourly_total for count in hourly]
@@ -250,7 +267,7 @@ def update_user_state(day, half_life_days=EWMA_HALF_LIFE_DAYS):
                 alpha = 1.0
                 state.hourly_profile = day_profile
                 state.ewma_message_length = length
-                state.ewma_off_hours_ratio = off_hours[(guild_id, user_id)] / hourly_total
+                state.ewma_off_hours_ratio = computed_off_hours / hourly_total
             else:
                 gap_days = max(1, (day - state.last_updated_date).days)
                 alpha = 1.0 - math.exp(
@@ -267,7 +284,7 @@ def update_user_state(day, half_life_days=EWMA_HALF_LIFE_DAYS):
                     if state.ewma_message_length is None
                     else (1.0 - alpha) * state.ewma_message_length + alpha * length
                 )
-            off_ratio = off_hours[(guild_id, user_id)] / hourly_total
+            off_ratio = computed_off_hours / hourly_total
             if state.last_updated_date is not None:
                 state.ewma_off_hours_ratio = (
                     off_ratio
@@ -286,21 +303,31 @@ def update_user_state(day, half_life_days=EWMA_HALF_LIFE_DAYS):
 
 def backfill_user_state():
     """Idempotently fold every date still represented by daily or retained raw data."""
-    return sum(update_user_state(day) for day in sorted(_source_dates()))
+    dates = sorted(_source_dates())
+    total = sum(update_user_state(day) for day in dates)
+    if dates:
+        set_app_state(USER_STATE_WATERMARK_KEY, dates[-1].isoformat(), commit=True)
+    return total
 
 
 def catch_up_user_state(through_day=None, max_days=None):
     """Fold every missed date up to `through_day`, oldest first.
 
-    Starts the day after the oldest `last_updated_date` (bounded by the oldest
-    surviving source date) so no member is double-counted, and folds at most
-    `max_days` days per call so a single request stays bounded. Dates whose
-    source rows are already gone are skipped and reported, never folded as 0.
+    Uses a persistent high-watermark so inactive/departed members do not pin
+    catch-up to old `MIN(last_updated_date)` values, and folds at most `max_days`
+    candidate days per call.
     """
     through_day = _as_date(through_day or (date.today() - timedelta(days=1)))
     if max_days is None:
         max_days = CATCH_UP_MAX_DAYS
-    marker = db.session.query(func.min(UserBehaviorState.last_updated_date)).scalar()
+    if UserBehaviorState.query.first() is None:
+        marker = None
+    else:
+        wm = get_app_state(USER_STATE_WATERMARK_KEY)
+        if wm:
+            marker = _as_date(wm)
+        else:
+            marker = db.session.query(func.max(UserBehaviorState.last_updated_date)).scalar()
     candidates, skipped = _catch_up_plan(through_day, marker, max_days)
     if skipped:
         logger.warning(
@@ -309,11 +336,14 @@ def catch_up_user_state(through_day=None, max_days=None):
             through_day,
         )
     folded = []
+    processed = 0
     for day in candidates:
-        if len(folded) >= max_days:
+        if processed >= max_days:
             break
+        processed += 1
         if update_user_state(day):
             folded.append(day.isoformat())
+        set_app_state(USER_STATE_WATERMARK_KEY, day.isoformat(), commit=True)
     return {"folded": len(folded), "skipped_no_source": skipped, "dates": folded}
 
 
@@ -409,13 +439,13 @@ def compute_guild_metrics_daily(day):
         | set(joins_leaves)
     )
     guild_ids = {guild_id for guild_id, _ in keys}
-    opted_out = opted_out_members(guild_ids)
+    excluded = excluded_members(guild_ids)
     db.session.query(GuildMetricsContributionDaily).filter_by(date=day).delete(
         synchronize_session=False
     )
     contributions = []
     for guild_id, user_id in keys:
-        if (guild_id, user_id) in opted_out:
+        if (guild_id, user_id) in excluded:
             continue
         metric = metrics.get((guild_id, user_id))
         messages = max(
@@ -464,21 +494,33 @@ def rebuild_guild_metrics_daily(guild_id, day):
     return changed
 
 
+def backfill_guild_metrics_daily(through_day=None):
+    """Fill every missing source date into GuildMetricsDaily up to `through_day`."""
+    through_day = _as_date(through_day or (date.today() - timedelta(days=1)))
+    existing = _dates(db.session.query(GuildMetricsDaily.date).distinct().all())
+    missing = [d for d in sorted(_source_dates()) if d <= through_day and d not in existing]
+    for day in missing:
+        compute_guild_metrics_daily(day)
+    return {"folded": len(missing), "dates": [d.isoformat() for d in missing]}
+
+
 def catch_up_guild_metrics_daily(through_day=None, max_days=None):
-    """Rebuild guild aggregates for dates missed since the last computed day."""
+    """Rebuild guild aggregates for dates missed (including earlier gaps) up to `through_day`."""
     through_day = _as_date(through_day or (date.today() - timedelta(days=1)))
     if max_days is None:
         max_days = CATCH_UP_MAX_DAYS
-    marker = db.session.query(func.max(GuildMetricsDaily.date)).scalar()
-    candidates, skipped = _catch_up_plan(through_day, marker, max_days)
+    existing = _dates(db.session.query(GuildMetricsDaily.date).distinct().all())
+    marker = max(existing) if existing else None
+    _, skipped = _catch_up_plan(through_day, marker, max_days)
     if skipped:
         logger.warning(
             "guild-metrics catch-up skipped %d day(s) with no surviving source data up to %s",
             skipped,
             through_day,
         )
+    missing = [d for d in sorted(_source_dates()) if d <= through_day and d not in existing]
     folded = []
-    for day in candidates:
+    for day in missing:
         if len(folded) >= max_days:
             break
         compute_guild_metrics_daily(day)
@@ -504,10 +546,10 @@ def _rebuild_rollup(day, period_type):
     rows = BehaviorMetricDaily.query.filter(
         BehaviorMetricDaily.date >= start, BehaviorMetricDaily.date < end
     ).all()
-    opted_out = opted_out_members({row.guild_id for row in rows})
+    excluded = excluded_members({row.guild_id for row in rows})
     grouped = defaultdict(list)
     for row in rows:
-        if (row.guild_id, row.user_id) not in opted_out:
+        if (row.guild_id, row.user_id) not in excluded:
             grouped[(row.guild_id, row.user_id)].append(row)
 
     db.session.query(BehaviorMetricsRollup).filter_by(
@@ -515,6 +557,16 @@ def _rebuild_rollup(day, period_type):
     ).delete(synchronize_session=False)
     values = []
     for (guild_id, user_id), daily_rows in grouped.items():
+        active_days = sum(
+            1
+            for row in daily_rows
+            if (row.messages or 0) > 0
+            or (row.pings_sent or 0) > 0
+            or (row.voice_hours or 0.0) > 0.0
+        )
+        if active_days == 0:
+            continue
+
         def average(field):
             nums = [
                 getattr(row, field)
@@ -529,7 +581,7 @@ def _rebuild_rollup(day, period_type):
                 user_id=user_id,
                 period_type=period_type,
                 period_start=start,
-                active_days=len(daily_rows),
+                active_days=active_days,
                 messages=sum(row.messages for row in daily_rows),
                 pings_sent=sum(row.pings_sent for row in daily_rows),
                 questions_asked=sum(row.questions_asked for row in daily_rows),

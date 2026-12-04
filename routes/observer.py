@@ -1911,20 +1911,23 @@ def compute_behavior_metrics_route():
             return jsonify({"error": "Invalid date, expected YYYY-MM-DD"}), 400
     with _compute_lock:
         _acquire_pg_advisory_lock(1001)
+        leave_erasure = erase_departed_members()
         result = compute_behavior_metrics(day=day)
         day = date.fromisoformat(result["date"])
+        result["leave_erasure"] = leave_erasure
         if not UserBehaviorState.query.first():
             result["state_backfilled"] = backfill_user_state()
         state_catch_up = catch_up_user_state(through_day=day)
         result["state_updated"] = state_catch_up["folded"]
         result["state_catch_up"] = state_catch_up
+        result["guild_metrics_catch_up"] = catch_up_guild_metrics_daily(
+            through_day=day - timedelta(days=1)
+        )
         result["guild_metrics"] = compute_guild_metrics_daily(day)
-        result["guild_metrics_catch_up"] = catch_up_guild_metrics_daily(through_day=day)
         if not BehaviorMetricsRollup.query.first():
             result["rollups_backfilled"] = backfill_behavior_metrics_rollups()
         else:
             result["rollups"] = catch_up_rollups(through_day=day)
-        result["leave_erasure"] = erase_departed_members()
         return jsonify(result), 200
 
 
