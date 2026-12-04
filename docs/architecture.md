@@ -34,33 +34,33 @@ exposing company data externally.
 │                                                                     │
 │  Raw events → Numerical feature vectors                             │
 │                                                                     │
-│  • MessageRecord → 28-dim vector (hourly profile + message stats)   │
-│  • Task + ScoreLog → 10-dim vector (completion, priority, streak)   │
-│  • Baselines: 90d historical + 7d current drift                     │
+│  • MessageRecord / Daily → 32-dim vector (hourly + stats + baseline)  │
+│  • Task + ScoreLog → 15-dim vector (10 work + 5 consent community)  │
+│  • Baselines & Lifetime: 90d + 30d half-life EWMA + 7d drift        │
 │                                                                     │
 │  All stored in PostgreSQL / SQLite. No raw content preserved.       │
 └───────────────────────────────┬─────────────────────────────────────┘
                                 │
                                 ▼
 ┌─────────────────────────────────────────────────────────────────────┐
-│                      ML PIPELINE (7 models)                         │
+│                      ML PIPELINE (9 modules)                        │
 │                                                                     │
 │  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐  ┌────────┐  │
 │  │   Anomaly    │  │   Burnout    │  │  Forecast    │  │Corrector│  │
-│  │ IsolationForest│ Weighted(5sig)│  │ RandomForest │  │ Ridge+ │  │
-│  │  32-dim feat │  │ 90d baseline │  │ 30d train    │  │Logistic│  │
+│  │ Quantile IF  │  │Weighted(7sig)│  │ Residual RF  │  │4d OOF  │  │
+│  │  32-dim feat │  │ + feedback   │  │ Calendar-day │  │Ridge/LR│  │
 │  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘  └───┬────┘  │
 │         │                 │                 │               │       │
 │  ┌──────┴─────────────────┴─────────────────┴───────────────┴────┐  │
-│  │              Federated Learning (FedAvg)                       │  │
-│  │         Cross-guild pattern aggregation, privacy-preserving    │  │
+│  │         Federated 7d Fade Learning (SGDClassifier FedAvg)      │  │
+│  │         Cross-guild aggregation, privacy-preserving            │  │
 │  └───────────────────────────────────────────────────────────────┘  │
 │                                                                     │
-│  ┌──────────────┐  ┌──────────────────┐                            │
-│  │   Growth     │  │  Work Anomaly    │                            │
-│  │ RandomForest │  │ IsolationForest  │                            │
-│  │ 90d train    │  │ per-org, 10-dim  │                            │
-│  └──────────────┘  └──────────────────┘                            │
+│  ┌──────────────┐  ┌──────────────────┐  ┌───────────────────────┐ │
+│  │   Growth     │  │  Work Anomaly    │  │ Unaddressed & Graph ML│ │
+│  │ RandomForest │  │ IsolationForest  │  │  TimeSeries LR +      │ │
+│  │ Calendar-day │  │ per-org, 15-dim  │  │  Edge-Fade / Roles    │ │
+│  └──────────────┘  └──────────────────┘  └───────────────────────┘ │
 └───────────────────────────────┬─────────────────────────────────────┘
                                 │
                                 ▼
@@ -71,7 +71,7 @@ exposing company data externally.
 │  │                        WORKSPACE                             │   │
 │  │               (Private Company Dashboard)                    │   │
 │  │                                                              │   │
-│  │  routes/workspace.py — 14 pages                              │   │
+│  │  routes/workspace.py — 28 routes (20+ pages)                 │   │
 │  │  Auth: email/password, 3 roles (admin/hr/member)             │   │
 │  │  CSRF-protected, rate-limited login (5/15min)                │   │
 │  │                                                              │   │
@@ -106,17 +106,20 @@ and buffers them in-memory for 30 seconds before flushing to the Flask observer 
 | Member join/leave | `events_presence.py` | Yes | `MemberJoinLeave` |
 | Voice state | `events_presence.py` | Yes | `VoiceActivity` |
 
-**Background tasks** (all in `tasks.py`):
+**Background tasks** (14 loops in `tasks.py`):
 
 | Task | Interval | What it does |
 |---|---|---|
-| Flush buffers | 30s | Send buffered events to observer API |
+| Flush buffers | 30s | Send buffered events (messages, pings, refs, presence) to observer API |
+| Ping joins & resolution | 5m | Track post-ping joins and resolve pending `PingEvent` return windows |
+| Pair scores recompute | 30m | Compute NPMI affinity, `unaddressed_rate`, and `PairLifetime` EWMA |
 | Reverse actions | 1h | Check/expire pending timeouts and bans |
-| Run ML forecast | 1h | `predict_next_24h(guild_id, log_prediction=True)` |
-| Poll Jira | 1h | `poll_and_sync_for_org()` per configured org |
-| Cleanup stale data | 6h | Prune old records |
+| Poll Jira | 1h | `poll_and_sync_for_org()` per configured org + global poll |
+| Run ML forecast | 6h | `predict_next_24h(guild_id, log_prediction=True)` |
+| Cleanup stale data | 6h | Enforce retention (180d msgs, 90d pings, 35d MessageRef) |
 | Rescan guilds | 6h | Update guild info, roles, channels |
 | Check overdue tasks | 6h | Auto-miss penalty for expired tasks |
+| Daily behavior rollup & backup | 24h | Roll up `BehaviorMetricDaily`, `GuildMetricsDaily`, `UserBehaviorState`, erase expired leavers, backup DB |
 | Health digest | 168h (1w) | Send weekly Slack summary |
 
 ### 2. Work Engine (Jira Integration)
@@ -141,13 +144,15 @@ organisation, maps Jira issues to linked workers (via `WorkerIdentity`), and cre
 
 | Module | Algorithm | Input Features | Output | Retrain Trigger |
 |---|---|---|---|---|
-| `anomaly.py` | Isolation Forest | 32-dim (message profile + hourly) | Per-user anomaly score + severity | `train_all()` or manual |
-| `burnout.py` | Weighted signals | 5 signals (volume, gaps, latency, streak, engagement) | Burnout score 0-100 | `train_all()` |
-| `forecast.py` | Random Forest + hourly profile | 30d hourly history + day-of-week | 24h prediction + daily total | Hourly via bot task |
-| `corrector.py` | Ridge + LogisticRegression | Admin correction history | Predicted score adjustment | `consume_retrain_request()` |
-| `federated.py` | LogisticRegression (FedAvg) | Per-guild off-hours features | Cross-guild classification | Round-based aggregation |
-| `growth.py` | Random Forest | 90d join/leave rates | 7d forecast | `train_all()` |
-| `work_anomaly.py` | Isolation Forest | 10-dim work features | Per-worker anomaly | `train_all()` |
+| `anomaly.py` | Quantile Isolation Forest | 32-dim (message profile + lifetime baseline) | Per-user anomaly score + severity | `train_all()` or manual |
+| `burnout.py` | Macro-normalized signals | 7 signals + bounded admin feedback weights | Burnout score 0-100 | `train_all()` |
+| `forecast.py` | Residual Random Forest | Calendar-day series + day-of-week | 24h prediction + daily total | `train_all()` + 6h bot logging |
+| `corrector.py` | 4-dim OOF Ridge + Logistic | De-leaked admin override features | Predicted score adjustment | `consume_retrain_request()` |
+| `federated.py` | `SGDClassifier` (FedAvg) | Per-guild daily snapshots | Cross-guild 7d fade classifier | Round-based aggregation |
+| `growth.py` | Random Forest | Calendar-day join/leave rates | 7d forecast | `train_all()` |
+| `work_anomaly.py` | Isolation Forest | 15-dim (10 work + 5 consent community priors) | Per-worker anomaly | `train_all()` |
+| `unaddressed.py` | `LogisticRegression` (`TimeSeriesSplit`) | 10-dim ping context | `unaddressed_risk` probability | `train_all()` |
+| `graph_ml.py` | `LogisticRegression` + Graph Stats | Pair lifetime + transition history | Edge fade probability, structural roles & priors | `train_all()` |
 
 ### The Self-Correction Loop (Forecast)
 
@@ -195,7 +200,7 @@ completely separate from Discord OAuth — organisations register independently.
 
 ### Key Design
 
-- **14 pages** under `/workspace/` route prefix (`routes/workspace.py`)
+- **28 routes (20+ pages)** under `/workspace/` route prefix (`routes/workspace.py`)
 - **Auth**: email/password registration, bcrypt password hashing, rate-limited login
 - **Roles**: admin (full control), hr (review + correct), member (read-only)
 - **Security**: CSRF tokens on all mutation endpoints, session isolation per org
@@ -231,24 +236,30 @@ Org registers → Admin invites members → Workers linked via Identities
 
 ## Database Schema
 
-SkillSync uses 28 SQLAlchemy models. Key models:
+SkillSync uses 41 SQLAlchemy models. Key models:
 
 | Model | Stores | Estimated Rows (production) |
 |---|---|---|
-| `MessageRecord` | Per-message metadata (no content) | 52,400+ |
-| `Worker` | Worker profiles, scores | 1,000+ |
-| `Organisation` | Company/workspace accounts | 1-5 |
+| `MessageRecord` | Per-message metadata (no content) | 188,000+ |
+| `BehaviorMetricDaily` | Durable anonymized daily user counts | 4,400+ |
+| `GuildMetricsDaily` | Durable guild-day rollups | 100+ |
+| `UserBehaviorState` | Lifetime bounded-decay member state | 780+ |
+| `PairLifetime` | Lifetime pairwise EWMA stats | 2,500+ |
+| `PingEvent` | Directed 1:1 ping resolution records | 19,900+ |
+| `PairScore` | NPMI affinity & `unaddressed_rate` | 1,300+ |
+| `Worker` | Worker profiles, scores | 15+ |
+| `Organisation` | Company/workspace accounts | 1-6 |
 | `OrgMember` | Workspace user accounts | 5-20 |
-| `WorkerIdentity` | Discord ↔ Jira identity links | 1,000+ |
+| `WorkerIdentity` | Discord ↔ Jira identity links | 15+ |
 | `Task` | Assigned work items | 100+ |
 | `ScoreLog` | Score change history | 5,000+ |
 | `AdminCorrection` | Manual override history | 15+ |
-| `PredictionLog` | ML prediction + outcome history | 2,800+ v2 rows |
+| `PredictionLog` | ML prediction + outcome history | 28,900+ |
 | `BehavioralAnomaly` | Flagged anomalies | 200+ |
 | `BurnoutRisk` | Burnout predictions | 50+ |
 | `GuildInfo` | Discord server metadata | 4 |
-| `GuildMember` | Per-member guild state | 14,000+ |
-| `UserBehaviorBaseline` | Per-user historical profiles | 135+ |
+| `GuildMember` | Per-member guild state | 5,100+ |
+| `UserBehaviorBaseline` | Per-user historical profiles | 400+ |
 
 ---
 
@@ -274,8 +285,8 @@ SkillSync is designed for local server deployment. All data stays on-premises.
 ### Current Deployment
 
 - **Flask dashboard**: Running on port 5000
-- **Discord bot**: Connected to 4 Discord servers (largest: ~13,000 members)
-- **Database**: SQLite (dev), PostgreSQL-ready for production
+- **Discord bot**: Connected to 4 Discord servers (largest: ~13,700 members)
+- **Database**: PostgreSQL (production), SQLite (dev & isolated pytest suite)
 - **ngrok tunnel**: Optional — used for bot → Flask communication during dev
 
 ### Entry Points

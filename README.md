@@ -34,20 +34,20 @@ Built as a final-year academic project.
 ┌──────────────────────────────────────────────────────────────────┐
 │                      EMBEDDING LAYER                              │
 │       (Buffered batch processing — bot_core / work_engine)        │
-│    Raw events → numerical feature vectors (28-dim / 10-dim)      │
+│    Raw events → numerical feature vectors (32-dim / 15-dim)      │
 └──────────────────────────────┬───────────────────────────────────┘
                                │
                                ▼
 ┌──────────────────────────────────────────────────────────────────┐
-│                      ML PIPELINE (7 models)                       │
+│                      ML PIPELINE (9 modules)                      │
 │                                                                   │
 │  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────────────┐  │
 │  │ Anomaly  │  │ Burnout  │  │Forecast  │  │Score Corrector   │  │
-│  │Detection │  │  Risk    │  │(24h vol) │  │(Ridge Regression)│  │
+│  │Detection │  │(7-signal)│  │(Residual)│  │(4-dim OOF Ridge) │  │
 │  └────┬─────┘  └────┬─────┘  └────┬─────┘  └────────┬─────────┘  │
 │       │             │             │                  │            │
 │  ┌────┴─────────────┴─────────────┴──────────────────┴─────────┐  │
-│  │         Federated Learning (cross-guild aggregation)        │  │
+│  │ Federated Fade (SGDClassifier FedAvg) + Graph ML + Unaddr.  │  │
 │  └─────────────────────────────────────────────────────────────┘  │
 └──────────────────────────────┬───────────────────────────────────┘
                                │
@@ -71,7 +71,7 @@ Built as a final-year academic project.
 The system works as a **closed loop**:
 
 1. **Data is collected** — The Community Engine and Work Engine continuously feed behavioral and task data into the database
-2. **ML models train** — 7 models (anomaly detection, burnout risk, activity forecast, score correction, federated learning, growth prediction, work anomaly) train on accumulated data
+2. **ML models train** — 9 ML modules (anomaly detection, 7-signal burnout risk, residual activity forecast, de-leaked score correction, federated 7-day fade, growth prediction, work anomaly, unaddressed risk, and interaction graph ML) train on accumulated lifetime and daily metadata
 3. **Insights are surfaced** — The Workspace displays scores, anomalies, forecasts, and health indicators to admins
 4. **Admins review and correct** — Every ML decision is reviewable. Corrections are stored as labeled training examples
 5. **Models improve** — A retrain cycle incorporates admin corrections, making the system more accurate over time
@@ -84,19 +84,20 @@ SkillSync is deployed and actively collecting data:
 
 | Server | Members | Purpose |
 |---|---|---|
-| Main production server | ~13,000 | Community activity, moderation, messages |
-| Secondary test server | ~500 | Development testing |
-| Debug / testing guild | ~50 | ML debugging |
-| Additional test guild | ~50 | Integration testing |
+| Main production server (SunRayBee) | ~13,700 | Community activity, moderation, messages |
+| Secondary server (Rope Agency) | ~40 | Secondary server |
+| Additional server (Rope Agency) | ~10 | Additional server |
+| Test guild (See i Dih) | ~20 | Development & integration testing |
 
-**Data collected:** 52,400+ messages processed across all guilds
+**Data collected:** 188,000+ `MessageRecord` rows, 4,400+ `BehaviorMetricDaily` rollups, 19,900+ `PingEvent` records, and 780+ `UserBehaviorState` profiles across production guilds
 
 **ML Pipeline Status:**
-- Anomaly detection: 135 users profiled, Isolation Forest trained
-- Burnout scoring: 5-signal composite with admin validation
-- Forecast: 2 main guilds trained, daily + hourly accuracy metrics
-- Score corrector: Ridge regression trained on admin correction history
-- Federated learning: 45 completed rounds, cross-guild pattern aggregation
+- Anomaly detection: 409 user baselines, quantile-calibrated Isolation Forest trained (32-dim + lifetime baselines)
+- Burnout scoring: 7-signal macro-normalized composite with admin validation
+- Forecast: 4 guilds trained (residual Random Forest), daily + hourly v2 accuracy metrics
+- Score corrector: De-leaked 4-dim OOF Ridge + Logistic Regression trained on admin correction history
+- Federated learning: 186 completed rounds (`7d_member_activity_fade` via warm-started `SGDClassifier` FedAvg)
+- Interaction graph ML: Edge-fade Logistic Regression, structural roles, and cross-guild pair priors
 
 ---
 
@@ -170,14 +171,14 @@ patterns) is profiling — it is governed by an explicit consent model:
   transitions, moderation actions.
 - **Retention horizons** (purged every 6h and on bot start): messages 180d
   (env `MESSAGE_RETENTION_DAYS`), pings 90d (`PING_RETENTION_DAYS`),
-  message refs 14d, voice sessions and join events 180d
-  (`VOICE_RETENTION_DAYS` / `JOIN_EVENT_RETENTION_DAYS`).
+  message refs 35d (`MESSAGE_REF_RETENTION_DAYS`), voice sessions and join
+  events 180d (`VOICE_RETENTION_DAYS` / `JOIN_EVENT_RETENTION_DAYS`).
 - **Lifetime behavior state** is updated from daily metadata before cleanup;
   EWMA fields use `LIFETIME_EWMA_HALF_LIFE_DAYS` (default 30).
 - **Corrector v2**: the score-corrector model was rebuilt without target-
-  leaking features (version 2). Delete `ml/models/score_corrector.joblib`
+  leaking features (4-dim OOF version 2). Delete `ml/models/score_corrector.joblib`
   to force an immediate retrain; otherwise the next training cycle replaces
-  it and honest CV metrics will be lower than the old leak-inflated ones.
+  it cleanly.
 
 ### How It Works
 
@@ -185,7 +186,7 @@ patterns) is profiling — it is governed by an explicit consent model:
 2. **Buffered flush** — events are collected in-memory for 30 seconds, then batch-sent to the observer API
 3. **Metadata-first** — only counts, rates, and timestamps are persisted
 4. **Privacy filters** — messages from private channels and known bot accounts are excluded
-5. **8 background tasks** run on intervals: buffer flush (30s), ML forecast (1h), Jira poll (1h), cleanup (6h), health digest (168h)
+5. **14 background tasks** run on intervals: buffer flush (30s), ping resolution (5m), pair scores (30m), ML forecast (6h), cleanup (6h), Jira poll (1h), daily behavior rollup & DB backup (24h), health digest (168h)
 
 ### Bot Commands
 
@@ -215,17 +216,19 @@ The Work Engine connects to Jira to synchronize enterprise task data into the wo
 
 ## ML Pipeline
 
-Seven models trained on community behavioral data and applied within the workspace:
+Nine machine-learning modules trained on durable community lifetime/daily metadata and enterprise task signals:
 
 | Module | Model | Window | What It Does |
 |---|---|---|---|
-| **Anomaly Detection** | Isolation Forest | 30d | Flags cross-user behavioral outliers (volume spikes, pattern shifts) |
-| **Burnout Risk** | 5 weighted signals | 90d baseline | Composite burnout score (0-100) from engagement decline, gaps, response time, etc. |
-| **Activity Forecast** | Random Forest + hourly profile | 30d train, all-time eval | Predicts daily message volume + 24h hourly distribution |
-| **Score Corrector** | Ridge + LogisticRegression | All admin history | Predicts correct score change from past admin overrides |
-| **Federated Learning** | LogisticRegression (FedAvg) | 30d | Cross-guild off-hours behavior classification (privacy-preserving) |
-| **Growth Prediction** | Random Forest | 90d | 7-day join/leave forecast and anomalous growth detection |
-| **Work Anomaly** | Isolation Forest (per-org) | 30d | Work behavior anomalies (completion rate, deadlines, priority handling) |
+| **Anomaly Detection** | Isolation Forest (quantile-calibrated) | 30d + lifetime baseline | Flags behavioral outliers (32-dim profile + baseline deviation) |
+| **Burnout Risk** | 7 weighted signals | 90d baseline + 7d drift | Composite burnout score (0-100) with bounded feedback weights |
+| **Activity Forecast** | Residual Random Forest + hourly profile | Calendar-day + all-time eval | Predicts daily message volume + 24h hourly distribution |
+| **Score Corrector** | 4-dim OOF Ridge + LogisticRegression | All admin history | De-leaked prediction of score adjustments from past admin overrides |
+| **Federated Learning** | `SGDClassifier` (sqrt-capped FedAvg) | Lifetime daily snapshots | Warm-started cross-guild 7-day member activity fade classification |
+| **Growth Prediction** | Random Forest | Calendar-day series | 7-day join/leave forecast and anomalous growth detection |
+| **Work Anomaly** | Isolation Forest (per-org) | 30d + community priors | Work behavior anomalies (15-dim with consent-gated community priors) |
+| **Unaddressed Risk** | LogisticRegression (`TimeSeriesSplit`) | 90d pings | Scores ping likelihood of going unaddressed (`unaddressed_rate`, 10-dim) |
+| **Interaction Graph ML** | LogisticRegression + Graph Taxonomy | `PairLifetime` + history | Edge-fade probability, structural roles (`Hub`/`Bridge`/etc.), and cross-guild priors |
 
 ### Accuracy & Honest Reporting
 
@@ -263,8 +266,11 @@ SkillSync/
 ├── bot.py                 Discord bot instance + event handlers
 ├── bot_commands.py        Prefix / slash bot commands (moderation, utility)
 ├── config.py              Configuration (reads from .env)
-├── database.py            SQLAlchemy models (28 tables) + Fernet encrypt/decrypt helpers
+├── database.py            SQLAlchemy models (41 tables) + Fernet encrypt/decrypt helpers
 ├── scoring.py             Core scoring logic (community + work)
+├── interactions.py        Pairwise ping resolution & NPMI/unaddressed_rate computation
+├── behavior_metrics.py    Daily behavior & guild metrics rollups + leave/opt-out erasure
+├── lifetime/              Durable UserBehaviorState, PairLifetime EWMA, consent privacy
 ├── requirements.txt       Python dependencies
 │
 ├── run_dashboard.py       Entry: start Flask dev server
@@ -274,9 +280,9 @@ SkillSync/
 ├── archive/               Legacy launchers
 │
 ├── routes/                Flask blueprints
-│   ├── workspace.py       Primary interface — ~14 workspace pages
+│   ├── workspace.py       Primary interface — 28 routes (20+ workspace pages)
 │   ├── observer.py        Bot-facing endpoints + ML control (~60 routes)
-│   ├── dashboard.py       Main guild dashboard
+│   ├── dashboard.py       Main guild dashboard, interaction graph, responsiveness
 │   ├── work.py            Work engine API
 │   ├── api.py             Public API (workers, tasks, leaderboard, corrections)
 │   ├── auth.py            Discord OAuth2 login
@@ -285,18 +291,19 @@ SkillSync/
 │
 ├── bot_core/              Discord bot internals
 │   ├── api_client.py      HTTP client → Flask observer endpoints
-│   ├── config.py          Bot config (intents, token, buffer limits)
+│   ├── config.py          Bot config (intents, token, buffer & retention defaults)
 │   ├── events_messages.py on_message handler
 │   ├── events_moderation.py  Ban/unban/update events
 │   ├── events_presence.py Presence / join / voice events
-│   ├── events_ready.py    on_ready + on_guild_join + 8 background task loops
+│   ├── events_ready.py    on_ready + on_guild_join + 14 background task loops
 │   ├── heartbeat.py       Periodic health-check loop
 │   ├── logging.py         Bot-side logging
 │   ├── parsers.py         Mod bot embed parsing, AutoMod alert parsing
+│   ├── ping_detect.py     Transient requires_response detection & 1:1 ping extraction
 │   ├── privacy.py         Metadata-first filtering rules
 │   ├── scanner.py         Per-guild scan (roles, channels, members, AutoMod)
 │   ├── state.py           In-memory caches, buffers, prefix cache
-│   └── tasks.py           8 background scheduled tasks
+│   └── tasks.py           14 background scheduled tasks
 │
 ├── work_engine/           Jira integration
 │   ├── connector_jira.py  Jira API client (SSRF-safe, Fernet-decrypted tokens)
@@ -305,15 +312,17 @@ SkillSync/
 │
 ├── ml/                    Machine learning modules
 │   ├── engine.py          Orchestrator: train_all, model status, health, drift detection
-│   ├── anomaly.py         Isolation Forest anomaly detection
-│   ├── burnout.py         5-signal weighted burnout scoring
-│   ├── forecast.py        Random Forest daily + hourly prediction
-│   ├── corrector.py       Ridge + LogisticRegression score correction
-│   ├── federated.py       FedAvg cross-guild aggregation
-│   ├── growth.py          Join/leave prediction + anomalous growth detection
-│   ├── features.py        28-dim feature engineering from MessageRecord
+│   ├── anomaly.py         Quantile-calibrated Isolation Forest anomaly detection
+│   ├── burnout.py         7-signal weighted burnout scoring with feedback calibration
+│   ├── forecast.py        Residual Random Forest daily + hourly prediction
+│   ├── corrector.py       De-leaked 4-dim OOF Ridge + LogisticRegression corrector
+│   ├── federated.py       Warm-started SGDClassifier sqrt-capped FedAvg (7d fade)
+│   ├── graph_ml.py        Interaction graph edge-fade ML, roles & cross-guild priors
+│   ├── growth.py          Calendar-day join/leave prediction + anomalous growth detection
+│   ├── unaddressed.py     TimeSeriesSplit LogisticRegression unaddressed-ping risk
+│   ├── features.py        32-dim user features, calendar series, lifetime priors
 │   ├── work_anomaly.py    Per-org work behavior anomaly detection
-│   └── work_features.py   10-dim feature extraction from Task + ScoreLog
+│   └── work_features.py   15-dim feature extraction from Task + ScoreLog + consent priors
 │
 ├── services/              Utility services
 │   └── slack.py           9 notification types (Slack webhook)
@@ -328,8 +337,12 @@ SkillSync/
 │
 ├── static/                CSS, Chart.js bundle, fonts
 ├── migrations/            Alembic database migration scripts
-├── tests/                 Pytest test suite
-│   ├── test_forecast.py   Forecast accuracy, SSRF, legacy filtering (passes)
+├── tests/                 Pytest test suite (12 test files + isolated conftest)
+│   ├── conftest.py        Isolated SQLite test DB, tmp ML artifacts, and bot logging guard
+│   ├── test_forecast.py   Forecast accuracy, SSRF, legacy filtering
+│   ├── test_interactions.py  Ping resolver, NPMI affinity, unaddressed_rate scorer
+│   ├── test_lifetime.py   UserBehaviorState, PairLifetime EWMA, opt-out/leave erasure
+│   ├── test_phase2_ml.py  Lifetime-wired ML pipeline & interaction graph ML
 │   ├── test_observer_and_bot.py  Observer endpoint behavior
 │   ├── test_security_and_routes.py  Auth, CSRF, rate limiting
 │   └── route_check.py     Route health scanner
@@ -410,11 +423,11 @@ python start_services.py    # Starts Flask + bot + ngrok as detached processes
 ## Running Tests
 
 ```bash
-# Run forecast tests (passing)
-python -m pytest tests/test_forecast.py -v
-
-# Full suite (some pre-existing failures unrelated to forecast changes)
+# Run full suite (isolated ML paths & SQLite test DB)
 python -m pytest tests/
+
+# Run forecast tests only
+python -m pytest tests/test_forecast.py -v
 ```
 
 ---
@@ -450,9 +463,9 @@ python -m pytest tests/
 
 - **Blueprint prefix collision**: `api_bp`, `community_bp`, `observer_bp`, and `work_bp` all register on `/api`. Works currently but is fragile.
 - **Single-process rate limiter**: In-memory `defaultdict(list)` — does not work across multiple workers.
-- **SQLite lock issues in tests**: All database operations for a test must be inside a single `app.app_context()` block.
-- **Forecast accuracy (v2)**: Based on limited resolved runs. Accuracy is honest but low-sample; stabilizes as daily runs accumulate.
-- **Anomaly detection is cross-user**: Finds outliers vs. the population, not per-user behavior change over time. Per-user lifetime tracking is a future direction.
+- **SQLite lock issues in tests**: All database operations for a test must be inside a single `app.app_context()` block. ML model artifacts and bot logs are isolated to temporary directories in `tests/conftest.py`.
+- **Forecast accuracy (v2)**: Based on accumulated resolved runs; accuracy stabilizes as daily runs accumulate.
+- **Cross-user vs longitudinal anomaly detection**: `anomaly.py` scores cross-user outliers against the guild population, while `UserBehaviorBaseline` + `UserBehaviorState` EWMA + `burnout.py` (`pattern_drift`) capture per-user longitudinal change.
 
 ---
 

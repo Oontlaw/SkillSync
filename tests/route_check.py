@@ -14,6 +14,7 @@ import sys
 # Ensure the project root is on sys.path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+os.environ["FLASK_ENV"] = "testing"
 os.environ["FLASK_SKIP_MIGRATIONS"] = "1"
 os.environ["SECRET_KEY"] = "test-secret-key-for-route-check"
 os.environ["DATABASE_URL"] = "sqlite:///:memory:"

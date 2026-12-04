@@ -172,8 +172,9 @@ def _ensure_heartbeat_thread():
     log("Heartbeat daemon thread started (10s interval)")
 
 
-# Start heartbeat thread on import
-_ensure_heartbeat_thread()
+# Start heartbeat thread on import (skip in test environments)
+if os.environ.get("FLASK_ENV") != "testing":
+    _ensure_heartbeat_thread()
 
 
 @tasks.loop(seconds=30)
