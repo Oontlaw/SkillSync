@@ -747,20 +747,17 @@ async def jira_per_org_poll_loop():
 
 
 def _compute_lead_bucket(prediction_time):
-    """Compute the lead bucket hours for the next target day.
+    """Compute the lead bucket hours until target_start (next midnight UTC).
 
     Target day is the next calendar day (midnight to midnight).
-    Lead bucket = hours from prediction_time to target_end (next midnight).
-    Rounds to one of: 24, 18, 12, 6.
+    Lead bucket = hours from prediction_time until target_start in [0, 24],
+    rounded to one of: 24, 18, 12, 6.
     """
     midnight = prediction_time.replace(hour=0, minute=0, second=0, microsecond=0)
     target_start = midnight + timedelta(days=1)
-    target_end = target_start + timedelta(hours=24)
-    hours_until_end = (target_end - prediction_time).total_seconds() / 3600.0
-    # Round to nearest standard bucket
+    hours_until_start = max(0.0, (target_start - prediction_time).total_seconds() / 3600.0)
     buckets = [24, 18, 12, 6]
-    closest = min(buckets, key=lambda b: abs(hours_until_end - b))
-    return closest
+    return min(buckets, key=lambda b: abs(hours_until_start - b))
 
 
 @tasks.loop(hours=6)

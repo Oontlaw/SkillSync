@@ -48,6 +48,7 @@ Accuracy metric return shape:
 """
 
 import json
+import math
 import os
 import uuid
 from collections import defaultdict
@@ -58,9 +59,16 @@ import numpy as np
 from sklearn.ensemble import RandomForestRegressor
 from sqlalchemy import func
 
-from database import MessageRecord, PredictionLog, db
+from database import (
+    BehaviorMetricDaily,
+    GuildActivityBaseline,
+    GuildMetricsDaily,
+    MessageRecord,
+    PredictionLog,
+    db,
+)
 from ml import model_path
-from ml.features import guild_daily_features
+from ml.features import guild_calendar_series, guild_daily_features
 
 MODELS_DIR = os.path.join(os.path.dirname(__file__), "models")
 
@@ -129,65 +137,199 @@ def _get_features(log):
     return {}
 
 
-def train(guild_id, days=30):
-    """Train a daily total message count forecast model for a guild."""
-    X, y, _ = guild_daily_features(guild_id, days=days)
-    if X is None or len(y) < 7:
+def _forecast_feature_series(guild_id, days=None):
+    """Build causal gap-aware daily features + EWMA baseline target for forecast.
+
+    Returns dict with keys X, y_raw, y_res, baselines, sample_weights, series,
+    or None if insufficient calendar days.
+    """
+    series = guild_calendar_series(guild_id, days=days, include_today=False)
+    if not series or len(series) < 7:
+        return None
+
+    counts = np.array([row["messages"] for row in series], dtype=float)
+    ewma_7 = 0.0
+    ewma_14 = 0.0
+    ewma_30 = 0.0
+    dow_ewma = {}
+    a7 = 1.0 - math.exp(-math.log(2.0) / 7.0)
+    a14 = 1.0 - math.exp(-math.log(2.0) / 14.0)
+    a30 = 1.0 - math.exp(-math.log(2.0) / 30.0)
+    a_dow = 0.25
+
+    X_list, y_raw, y_res, baselines = [], [], [], []
+    # Seed initial EWMAs safely on day 0
+    first_nz = next((c for c in counts if c > 0), 1.0)
+    ewma_7 = float(first_nz)
+    ewma_14 = float(first_nz)
+    ewma_30 = float(first_nz)
+
+    for i, row in enumerate(series):
+        dow = row["dow"]
+        base = max(ewma_14, 10.0)
+        yest = counts[i - 1] if i >= 1 else ewma_7
+        avg3 = float(counts[max(0, i - 3) : i].mean()) if i > 0 else ewma_7
+        avg7 = float(counts[max(0, i - 7) : i].mean()) if i > 0 else ewma_7
+        d_base = dow_ewma.get(dow, ewma_14)
+
+        X_list.append(
+            [
+                math.sin(2.0 * math.pi * dow / 7.0),
+                math.cos(2.0 * math.pi * dow / 7.0),
+                yest / base,
+                avg3 / base,
+                avg7 / base,
+                d_base / base,
+                min(row["days_since_active"], 30) / 30.0,
+                1.0 if row["is_gap_day"] else 0.0,
+                math.log1p(row["active_users"] if i == 0 else series[i - 1]["active_users"]),
+                math.log1p(base),
+            ]
+        )
+        y_val = float(row["messages"])
+        y_raw.append(y_val)
+        y_res.append(math.log1p(y_val) - math.log1p(base))
+        baselines.append(base)
+
+        # Causal updates after observing day i (update DOW/short EWMAs, skip inflating zero outages on slow baseline)
+        ewma_7 = (1.0 - a7) * ewma_7 + a7 * y_val
+        ewma_14 = (1.0 - a14) * ewma_14 + a14 * y_val
+        if not row["is_gap_day"]:
+            ewma_30 = (1.0 - a30) * ewma_30 + a30 * y_val
+            dow_ewma[dow] = (1.0 - a_dow) * dow_ewma.get(dow, ewma_14) + a_dow * y_val
+
+    # Regime-shift-aware exponential recency weights: halve half-life when 7d/30d shift > 2x
+    ratio = (ewma_7 + 1.0) / (ewma_30 + 1.0)
+    half_life = 10.5 if (ratio < 0.5 or ratio > 2.0) else 21.0
+    n = len(series)
+    weights = np.array(
+        [math.exp(-math.log(2.0) * (n - 1 - idx) / half_life) for idx in range(n)],
+        dtype=float,
+    )
+    return {
+        "X": np.array(X_list, dtype=float),
+        "y_raw": np.array(y_raw, dtype=float),
+        "y_res": np.array(y_res, dtype=float),
+        "baselines": np.array(baselines, dtype=float),
+        "weights": weights,
+        "series": series,
+        "next_state": {
+            "ewma_7": ewma_7,
+            "ewma_14": ewma_14,
+            "dow_ewma": dow_ewma,
+        },
+    }
+
+
+def train(guild_id, days=None):
+    """Train a residual RandomForest daily forecast model from lifetime calendar data."""
+    data = _forecast_feature_series(guild_id, days=days)
+    if data is None or len(data["y_raw"]) < 7:
+        n_pts = len(data["y_raw"]) if data is not None else 0
         return {
             "status": "skipped",
-            "reason": f"Only {len(y) if y is not None else 0} daily data points (need >= 7)",
+            "reason": f"Only {n_pts} daily data points (need >= 7)",
         }
+
+    X = data["X"]
+    y_res = data["y_res"]
+    y_raw = data["y_raw"]
+    baselines = data["baselines"]
+    weights = data["weights"]
+
     model = RandomForestRegressor(
-        n_estimators=100,
-        max_depth=10,
+        n_estimators=120,
+        max_depth=8,
         min_samples_leaf=2,
         random_state=42,
         n_jobs=-1,
     )
-    model.fit(X, y)
+    model.fit(X, y_res, sample_weight=weights)
+
+    # Reconstruct predictions for honest MAE/R2 telemetry
+    pred_res = np.clip(model.predict(X), -2.5, 2.5)
+    preds_raw = np.maximum(0.0, np.expm1(np.log1p(baselines) + pred_res))
+    ss_res = float(np.sum((y_raw - preds_raw) ** 2))
+    ss_tot = float(np.sum((y_raw - np.mean(y_raw)) ** 2))
+    r2_raw = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0
+    mae = float(np.mean(np.abs(y_raw - preds_raw)))
+
+    # Lightweight causal walk-forward MAE on trailing tail when >= 14 days
+    wf_mae = mae
+    if len(y_raw) >= 14:
+        split = max(7, int(len(y_raw) * 0.75))
+        wf_model = RandomForestRegressor(
+            n_estimators=80, max_depth=8, min_samples_leaf=2, random_state=42, n_jobs=-1
+        )
+        wf_model.fit(X[:split], y_res[:split], sample_weight=weights[:split])
+        wf_pred = np.maximum(
+            0.0, np.expm1(np.log1p(baselines[split:]) + np.clip(wf_model.predict(X[split:]), -2.5, 2.5))
+        )
+        wf_mae = float(np.mean(np.abs(y_raw[split:] - wf_pred)))
+
+    bundle = {
+        "feature_version": 2,
+        "model": model,
+    }
     os.makedirs(MODELS_DIR, exist_ok=True)
-    joblib.dump(model, model_path("forecast", guild_id))
-    score = model.score(X, y)
+    joblib.dump(bundle, model_path("forecast", guild_id))
     return {
         "status": "trained",
         "guild_id": guild_id,
-        "r2_score": round(float(score), 3),
-        "samples": len(y),
+        "r2_score": round(float(r2_raw), 3),
+        "mae": round(wf_mae, 2),
+        "samples": len(y_raw),
     }
 
 
 def _hourly_profile_from_30d(guild_id):
-    """Compute hourly proportion from last 30 days of actual data.
+    """Compute hourly proportion from BehaviorMetricDaily + recent MessageRecord.
     Returns list of 24 floats summing to 1.0 (fractions of daily total).
     Falls back to GuildActivityBaseline or uniform if no data."""
+    cutoff_date = (datetime.utcnow() - timedelta(days=30)).date()
+    hourly = np.zeros(24, dtype=float)
+    covered_dates = set()
+
+    for row in BehaviorMetricDaily.query.filter(
+        BehaviorMetricDaily.guild_id == guild_id,
+        BehaviorMetricDaily.date >= cutoff_date,
+    ).all():
+        if not row.extra:
+            continue
+        try:
+            ex = json.loads(row.extra) if isinstance(row.extra, str) else row.extra
+            slice_24 = ex.get("day_hourly_24") if isinstance(ex, dict) else None
+            if isinstance(slice_24, list) and len(slice_24) == 24:
+                covered_dates.add(row.date)
+                for h, c in enumerate(slice_24):
+                    hourly[h] += float(c or 0)
+        except (TypeError, ValueError):
+            continue
+
     cutoff = datetime.utcnow() - timedelta(days=30)
-    rows = (
+    raw_rows = (
         MessageRecord.query.filter(
             MessageRecord.guild_id == guild_id,
             MessageRecord.created_at >= cutoff,
             MessageRecord.hour_of_day != None,
         )
-        .with_entities(MessageRecord.hour_of_day)
+        .with_entities(MessageRecord.hour_of_day, MessageRecord.created_at)
         .all()
     )
-    if rows:
-        hourly = defaultdict(int)
-        for (hour,) in rows:
-            hourly[hour] += 1
-        total = sum(hourly.values())
-        if total > 0:
-            return [hourly.get(h, 0) / total for h in range(24)]
+    for hour, created in raw_rows:
+        if created.date() not in covered_dates:
+            hourly[int(hour)] += 1.0
 
-    # Fallback: GuildActivityBaseline all-time hourly_mean
-    from database import GuildActivityBaseline
+    total = float(hourly.sum())
+    if total > 0:
+        return [float(hourly[h] / total) for h in range(24)]
 
     baseline = GuildActivityBaseline.query.filter_by(guild_id=guild_id).first()
     if baseline and baseline.hourly_mean:
-        total = sum(baseline.hourly_mean)
-        if total > 0:
-            return [count / total for count in baseline.hourly_mean]
+        b_total = sum(baseline.hourly_mean)
+        if b_total > 0:
+            return [count / b_total for count in baseline.hourly_mean]
 
-    # Uniform fallback
     return [1.0 / 24] * 24
 
 
@@ -320,11 +462,14 @@ def _build_daily_error_profile(guild_id, days=30, lead_bucket_hours=None):
         if run_id not in by_case[case_key]:
             by_case[case_key][run_id] = {
                 "pred_sum": 0.0,
+                "raw_daily_total": meta.get("raw_daily_total"),
                 "actual_sum": 0.0,
                 "max_pt": log.prediction_time,
             }
         by_case[case_key][run_id]["pred_sum"] += float(log.prediction_value or 0)
         by_case[case_key][run_id]["actual_sum"] += float(log.actual_value or 0)
+        if by_case[case_key][run_id]["raw_daily_total"] is None and meta.get("raw_daily_total") is not None:
+            by_case[case_key][run_id]["raw_daily_total"] = meta.get("raw_daily_total")
         by_case[case_key][run_id]["max_pt"] = max(
             by_case[case_key][run_id]["max_pt"], log.prediction_time
         )
@@ -332,31 +477,48 @@ def _build_daily_error_profile(guild_id, days=30, lead_bucket_hours=None):
     if not by_case:
         return {}
 
-    # Step 2: For each case, keep only the latest prediction_run
-    run_errors = []
+    # Step 2: Keep latest prediction_run per case, ordered chronologically for EWMA weighting
+    ordered_cases = []
     for case_key, runs in by_case.items():
-        # Pick the run with the latest prediction_time
         best_run_id = max(runs.keys(), key=lambda rid: runs[rid]["max_pt"])
         best = runs[best_run_id]
-        run_errors.append((best["pred_sum"], best["actual_sum"]))
+        raw_pred = (
+            float(best["raw_daily_total"])
+            if best["raw_daily_total"] is not None
+            else float(best["pred_sum"])
+        )
+        ordered_cases.append((best["max_pt"], raw_pred, best["actual_sum"]))
+    ordered_cases.sort(key=lambda item: item[0])
 
-    if len(run_errors) < 2:
+    if len(ordered_cases) < 2:
         return {}
 
-    predicted_vals = [p for p, a in run_errors]
-    actual_vals = [a for p, a in run_errors]
-    mean_pred = float(np.mean(predicted_vals))
-    mean_actual = float(np.mean(actual_vals))
+    latest_pt = ordered_cases[-1][0]
+    weights = np.array(
+        [
+            math.exp(-math.log(2.0) * max(0.0, (latest_pt - pt).total_seconds() / 86400.0) / 7.0)
+            for pt, _p, _a in ordered_cases
+        ],
+        dtype=float,
+    )
+    w_sum = max(float(weights.sum()), 1e-9)
+    predicted_vals = np.array([p for _pt, p, _a in ordered_cases], dtype=float)
+    actual_vals = np.array([a for _pt, _p, a in ordered_cases], dtype=float)
+    mean_pred = float((weights * predicted_vals).sum() / w_sum)
+    mean_actual = float((weights * actual_vals).sum() / w_sum)
     signed_error = mean_pred - mean_actual
-    error_ratio = signed_error / max(mean_actual, 1)
-    per_run_signed = [p - a for p, a in run_errors]
+    error_ratio = signed_error / max(mean_actual, 1.0)
+    # Bounded multiplicative correction factor in [0.25, 2.5] to prevent saturation on 3x shifts
+    correction_factor = max(0.25, min(2.5, mean_actual / max(mean_pred, 1.0)))
+    per_run_signed = [float(p - a) for _pt, p, a in ordered_cases]
 
     return {
         "predicted_total": round(mean_pred, 1),
         "actual_total": round(mean_actual, 1),
         "signed_error": round(signed_error, 1),
         "error_ratio": round(error_ratio, 4),
-        "samples": len(run_errors),
+        "correction_factor": round(correction_factor, 4),
+        "samples": len(ordered_cases),
         "per_run_signed": [round(e, 1) for e in per_run_signed],
     }
 
@@ -400,7 +562,7 @@ def _log_forecast_predictions(
         metadata = {
             "guild_id": guild_id,
             "predicted_hour": h,
-            "predicted_dow": now.weekday(),
+            "predicted_dow": (now + timedelta(days=1)).weekday(),
             "prediction_date": today_midnight.isoformat(),
             "daily_total": int(daily_pred_corrected),
             "raw_daily_total": int(daily_pred_raw),
@@ -491,26 +653,15 @@ def _build_error_profile(guild_id, days=30):
     return profile
 
 
-def predict_next_24h(guild_id, days=30, log_prediction=False, lead_bucket_hours=24):
-    """Predict total messages for the next 24h, then distribute by hourly profile.
-
-    Two-layer correction:
-      1. Daily volume correction: adjusts the raw daily total based on recent
-         over/under prediction bias.
-      2. Hourly shape correction: distributes the corrected daily total across
-         24 hours and adjusts per-hour bias.
-
-    Returns list of 24 ints (predicted counts per hour), or None if insufficient data.
-
-    When log_prediction=True (scheduled/bot runs), logs 24 PredictionLog rows.
-    When log_prediction=False (page views), returns predictions without writing to DB.
+def predict_next_24h(guild_id, days=None, log_prediction=False, lead_bucket_hours=24):
+    """Predict total messages for the next calendar day using the lifetime model
+    (predicting tomorrow's day of week from completed calendar days), then
+    apply two-layer bias correction and distribute across 24 hours.
     """
     # ── Inactivity guard ──
     is_inactive, recent_count, inactivity_factor = _check_inactivity(guild_id)
     if is_inactive:
-        # Return near-zero forecast: a tiny non-zero to avoid divide-by-zero,
-        # but clearly signaling inactivity
-        near_zero = [1] * 24  # 1 message per hour = 24/day, essentially inactive
+        near_zero = [1] * 24
         if log_prediction:
             _log_forecast_predictions(
                 guild_id,
@@ -527,86 +678,75 @@ def predict_next_24h(guild_id, days=30, log_prediction=False, lead_bucket_hours=
     if not os.path.exists(path):
         return None
 
-    model = joblib.load(path)
+    loaded = joblib.load(path)
+    is_v2_bundle = isinstance(loaded, dict) and loaded.get("feature_version") == 2
+    model = loaded["model"] if is_v2_bundle else loaded
+
     now = datetime.utcnow()
-    current_dow = now.weekday()
+    target_dow = (now + timedelta(days=1)).weekday()
+    dow_sin = np.sin(2 * np.pi * target_dow / 7)
+    dow_cos = np.cos(2 * np.pi * target_dow / 7)
 
-    # Build feature vector for the next full day
-    dow_sin = np.sin(2 * np.pi * current_dow / 7)
-    dow_cos = np.cos(2 * np.pi * current_dow / 7)
-
-    # Get recent daily totals
-    cutoff = now - timedelta(days=days)
-    rows = (
-        MessageRecord.query.filter(
-            MessageRecord.guild_id == guild_id,
-            MessageRecord.created_at >= cutoff,
+    if is_v2_bundle:
+        feat_data = _forecast_feature_series(guild_id, days=days)
+        if feat_data is None:
+            return None
+        series = feat_data["series"]
+        counts_arr = feat_data["y_raw"]
+        nxt = feat_data["next_state"]
+        base = max(nxt["ewma_14"], 10.0)
+        yest = float(counts_arr[-1])
+        avg3 = float(counts_arr[-3:].mean()) if len(counts_arr) >= 3 else float(counts_arr.mean())
+        avg7 = float(counts_arr[-7:].mean()) if len(counts_arr) >= 7 else float(counts_arr.mean())
+        d_base = float(nxt["dow_ewma"].get(target_dow, nxt["ewma_14"]))
+        last_row = series[-1]
+        X_pred = np.array(
+            [
+                [
+                    dow_sin,
+                    dow_cos,
+                    yest / base,
+                    avg3 / base,
+                    avg7 / base,
+                    d_base / base,
+                    min(last_row["days_since_active"], 30) / 30.0,
+                    1.0 if last_row["is_gap_day"] else 0.0,
+                    math.log1p(last_row["active_users"]),
+                    math.log1p(base),
+                ]
+            ],
+            dtype=float,
         )
-        .with_entities(MessageRecord.created_at)
-        .all()
-    )
-    if not rows:
-        return None
+        pred_res = float(np.clip(model.predict(X_pred)[0], -2.5, 2.5))
+        daily_pred_raw = max(1, int(round(math.expm1(math.log1p(base) + pred_res))))
+    else:
+        series = guild_calendar_series(guild_id, days=days or 30, include_today=False)
+        if not series:
+            return None
+        counts_arr = np.array([row["messages"] for row in series], dtype=float)
+        yesterday_total = float(counts_arr[-1]) if len(counts_arr) >= 1 else 0.0
+        avg_3 = float(counts_arr[-3:].mean()) if len(counts_arr) >= 3 else float(counts_arr.mean())
+        avg_7 = float(counts_arr[-7:].mean()) if len(counts_arr) >= 7 else float(counts_arr.mean())
+        dow_vals = [row["messages"] for row in series if row["dow"] == target_dow]
+        dow_avg = float(np.mean(dow_vals)) if dow_vals else float(counts_arr.mean())
+        X_pred = np.array([[dow_sin, dow_cos, yesterday_total, avg_3, avg_7, dow_avg]])
+        daily_pred_raw = max(0, int(round(model.predict(X_pred)[0])))
+        if daily_pred_raw == 0:
+            daily_pred_raw = max(int(round(dow_avg)), 1)
 
-    daily_totals = defaultdict(int)
-    day_dows = {}
-    for (created,) in rows:
-        daily_totals[created.date()] += 1
-        day_dows[created.date()] = created.weekday()
-
-    sorted_days = sorted(daily_totals.keys())
-    counts_arr = np.array([daily_totals[d] for d in sorted_days])
-
-    yesterday_total = float(counts_arr[-1]) if len(counts_arr) >= 1 else 0.0
-    avg_3 = (
-        float(counts_arr[-3:].mean())
-        if len(counts_arr) >= 3
-        else float(counts_arr.mean())
-    )
-    avg_7 = (
-        float(counts_arr[-7:].mean())
-        if len(counts_arr) >= 7
-        else float(counts_arr.mean())
-    )
-
-    # Compute dow mean
-    dow_sums = defaultdict(list)
-    for d, count in zip(sorted_days, counts_arr):
-        dow_sums[day_dows[d]].append(count)
-    dow_means = {dw: float(np.mean(vals)) for dw, vals in dow_sums.items()}
-    dow_avg = float(dow_means.get(current_dow, counts_arr.mean()))
-
-    # ── Apply inactivity blending ──
     if inactivity_factor < 1.0:
-        # Blend toward recent actuals when activity is decaying
-        recent_avg = (
-            float(counts_arr[-3:].mean())
-            if len(counts_arr) >= 3
-            else float(counts_arr.mean())
-        )
-        # Weight recent actuals more heavily when activity pattern is changing
-        blend_weight = 1.0 - inactivity_factor
-        dow_avg = dow_avg * (1 - blend_weight * 0.5) + recent_avg * (blend_weight * 0.5)
+        daily_pred_raw = max(1, int(round(daily_pred_raw * inactivity_factor)))
 
-    X_pred = np.array([[dow_sin, dow_cos, yesterday_total, avg_3, avg_7, dow_avg]])
-    daily_pred_raw = model.predict(X_pred)[0]
-    daily_pred_raw = max(0, int(round(daily_pred_raw)))
-
-    # If prediction is 0, fall back to dow_mean
-    if daily_pred_raw == 0:
-        daily_pred_raw = max(int(round(dow_avg)), 1)
-
-    # ── Layer 1: Daily volume bias correction ──
+    # ── Layer 1: Daily volume bias correction (raw_daily_total baseline, [0.25, 2.5]) ──
     daily_error_profile = _build_daily_error_profile(
         guild_id, days=30, lead_bucket_hours=lead_bucket_hours
     )
     daily_correction_factor = 1.0
 
     if daily_error_profile and daily_error_profile.get("samples", 0) >= 2:
-        error_ratio = daily_error_profile["error_ratio"]
-        # Apply capped correction
-        correction = max(-DAILY_CORRECTION_CAP, min(DAILY_CORRECTION_CAP, -error_ratio))
-        daily_correction_factor = 1.0 + correction
+        daily_correction_factor = float(
+            daily_error_profile.get("correction_factor", 1.0)
+        )
         daily_pred_corrected = max(
             1, int(round(daily_pred_raw * daily_correction_factor))
         )
@@ -738,6 +878,21 @@ def resolve_outcomes(days_back=7):
             .all()
         )
         hourly_actuals = {row.hour_of_day: row.cnt for row in hourly_actual_rows}
+        if not hourly_actuals:
+            # Fallback to GuildMetricsDaily if raw MessageRecord rows were purged by TTL
+            gmd = GuildMetricsDaily.query.filter_by(
+                guild_id=gid, date=day_start.date()
+            ).first()
+            if gmd and (gmd.messages or 0) > 0:
+                shape = _hourly_profile_from_30d(gid)
+                rem = int(gmd.messages)
+                for h in range(24):
+                    cnt_h = int(round(gmd.messages * shape[h]))
+                    hourly_actuals[h] = cnt_h
+                    rem -= cnt_h
+                if rem != 0:
+                    peak_h = max(range(24), key=lambda idx: hourly_actuals[idx])
+                    hourly_actuals[peak_h] = max(0, hourly_actuals[peak_h] + rem)
 
         # Daily totals for daily correctness
         daily_actual = sum(hourly_actuals.values())
@@ -1055,7 +1210,7 @@ def get_accuracy_metrics(days=7, guild_id=None):
     }
 
 
-def train_all_guilds(days=30):
+def train_all_guilds(days=None):
     """Train forecast models for all guilds with sufficient data."""
     from database import GuildInfo
 

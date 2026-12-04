@@ -6,12 +6,21 @@ Signals grow in accuracy as UserBehaviorBaseline accumulates data.
 """
 
 import json
+import math
 import os
 from datetime import datetime, timedelta
 
 import numpy as np
 
-from database import PredictionLog, db
+from database import (
+    BehaviorMetricDaily,
+    GuildMember,
+    GuildMetricsDaily,
+    PredictionLog,
+    UserBehaviorState,
+    db,
+)
+from ml.features import guild_calendar_series
 
 MODELS_DIR = os.path.join(os.path.dirname(__file__), "models")
 BURNOUT_MODEL_PATH = os.path.join(MODELS_DIR, "burnout_iforest.joblib")
@@ -46,27 +55,42 @@ def _parse_signals(raw_signals):
     return [s.strip().strip('"[] ') for s in raw_signals.split(",") if s.strip()]
 
 
-def _effective_signal_weights(days=90):
-    """Adjust signal weights using recent confirmed/dismissed burnout feedback."""
+_SIGNAL_KEY_ALIAS = {
+    "frequent_anomalies": "anomaly_freq",
+    "volume_volatility": "volume_drop",
+    "increasing_reversals": "reversal_rate",
+    "voice_creep": "voice_creep",
+    "off_hours_pattern": "off_hours_spike",
+    "pattern_drift": "pattern_drift",
+    "frequent_corrections": "correction_rate",
+}
+
+
+def _effective_signal_weights(days=365):
+    """Adjust signal weights using confirmed/dismissed feedback with 180d half-life."""
     from database import BurnoutRisk
 
     weights = SIGNAL_WEIGHTS.copy()
-    cutoff = datetime.utcnow() - timedelta(days=days)
+    now = datetime.utcnow()
+    cutoff = now - timedelta(days=days)
     reviewed = BurnoutRisk.query.filter(
         BurnoutRisk.feedback.in_(("confirmed", "dismissed")),
         BurnoutRisk.feedback_at != None,
         BurnoutRisk.feedback_at >= cutoff,
     ).all()
 
-    signal_feedback = {signal: {"confirmed": 0, "dismissed": 0} for signal in weights}
+    signal_feedback = {signal: {"confirmed": 0.0, "dismissed": 0.0} for signal in weights}
     for risk in reviewed:
-        for signal in _parse_signals(risk.signals):
-            if signal in signal_feedback:
-                signal_feedback[signal][risk.feedback] += 1
+        age_days = max(0.0, (now - risk.feedback_at).total_seconds() / 86400.0)
+        decay = math.exp(-math.log(2.0) * age_days / 180.0)
+        for raw_sig in _parse_signals(risk.signals):
+            key = _SIGNAL_KEY_ALIAS.get(raw_sig, raw_sig)
+            if key in signal_feedback:
+                signal_feedback[key][risk.feedback] += decay
 
     for signal, counts in signal_feedback.items():
         total = counts["confirmed"] + counts["dismissed"]
-        if total < 3:
+        if total < 1.5:
             continue
         confidence = (counts["confirmed"] - counts["dismissed"]) / total
         weights[signal] = max(0.02, weights[signal] * (1 + confidence * 0.35))
@@ -121,31 +145,76 @@ def _compute_signal_scores(discord_id, worker_id, days=30):
     if signals["anomaly_freq"] >= 0.4:
         triggered.append("frequent_anomalies")
 
-    # 2. volume_drop — compare recent vs baseline
+    # 2. volume_drop — active-day & guild-macro normalized via BehaviorMetricDaily + GuildMetricsDaily
     baseline = (
         UserBehaviorBaseline.query.filter_by(discord_id=discord_id)
         .order_by(UserBehaviorBaseline.updated_at.desc())
         .first()
     )
+    target_gid = baseline.guild_id if baseline else None
+    today = datetime.utcnow().date()
+    cutoff_date = today - timedelta(days=days)
+    bmd_q = BehaviorMetricDaily.query.filter(
+        BehaviorMetricDaily.user_id == discord_id,
+        BehaviorMetricDaily.date >= cutoff_date,
+    )
+    if target_gid:
+        bmd_q = bmd_q.filter(BehaviorMetricDaily.guild_id == target_gid)
+    bmd_rows = bmd_q.order_by(BehaviorMetricDaily.date.desc()).all()
 
-    if baseline and baseline.mean_daily_msgs_90d and baseline.mean_daily_msgs_90d > 0:
-        recent_msgs = MessageRecord.query.filter(
-            MessageRecord.discord_id == discord_id,
-            MessageRecord.created_at >= cutoff,
-        ).count()
-        recent_daily = recent_msgs / max(days, 1)
-        drop_ratio = 1.0 - (recent_daily / baseline.mean_daily_msgs_90d)
+    state_q = UserBehaviorState.query.filter_by(discord_id=discord_id)
+    if target_gid:
+        state_q = state_q.filter_by(guild_id=target_gid)
+    user_state = state_q.order_by(UserBehaviorState.lifetime_messages.desc()).first()
+    base_active_mean = (
+        float(baseline.mean_daily_msgs_90d)
+        if baseline and baseline.mean_daily_msgs_90d
+        else (float(user_state.mean_daily_messages) if user_state and user_state.mean_daily_messages else 0.0)
+    )
+
+    if base_active_mean > 0:
+        active_day_counts = [float(r.messages) for r in bmd_rows if (r.messages or 0) > 0]
+        if active_day_counts:
+            recent_active_daily = float(np.mean(active_day_counts))
+        else:
+            raw_days = (
+                db.session.query(
+                    db.func.date(MessageRecord.created_at),
+                    db.func.count(MessageRecord.id),
+                )
+                .filter(MessageRecord.discord_id == discord_id, MessageRecord.created_at >= cutoff)
+                .group_by(db.func.date(MessageRecord.created_at))
+                .all()
+            )
+            recent_active_daily = float(np.mean([cnt for _, cnt in raw_days])) if raw_days else 0.0
+
+        # Adjust expected baseline by guild-macro shift so server-wide drops do not flag everyone
+        macro_ratio = 1.0
+        if target_gid:
+            g_series = [r for r in guild_calendar_series(target_gid, days=90, include_today=False) if not r["is_gap_day"]]
+            if len(g_series) >= 14:
+                recent_g = [r["messages"] for r in g_series if r["date"] >= cutoff_date]
+                all_g = [r["messages"] for r in g_series]
+                if recent_g and np.mean(all_g) > 0:
+                    macro_ratio = max(0.25, min(2.0, float(np.mean(recent_g) / np.mean(all_g))))
+
+        expected_daily = base_active_mean * macro_ratio
+        drop_ratio = 1.0 - (recent_active_daily / max(expected_daily, 0.1))
         signals["volume_drop"] = max(0.0, min(1.0, drop_ratio))
         if signals["volume_drop"] >= 0.4:
             triggered.append("volume_volatility")
     else:
         signals["volume_drop"] = 0.0
 
-    # 3. reversal_rate — erroneous mod actions
+    # 3. reversal_rate — match reversal / reversed / wrongful moderation logs
     reversals = ScoreLog.query.filter(
         ScoreLog.worker_id == worker_id,
         ScoreLog.change < 0,
-        ScoreLog.reason.ilike("%reversal%"),
+        db.or_(
+            ScoreLog.reason.ilike("%reversal%"),
+            ScoreLog.reason.ilike("%reversed%"),
+            ScoreLog.reason.ilike("%wrongful%"),
+        ),
         ScoreLog.created_at >= cutoff,
     ).count()
     total_actions = ScoreLog.query.filter(
@@ -157,7 +226,7 @@ def _compute_signal_scores(discord_id, worker_id, days=30):
     if signals["reversal_rate"] >= 0.4:
         triggered.append("increasing_reversals")
 
-    # 4. voice_creep — unusual voice hours vs baseline
+    # 4. voice_creep — compare against both session length and lifetime daily voice norm
     voice_sessions = (
         VoiceActivity.query.filter(
             VoiceActivity.discord_id == discord_id,
@@ -167,9 +236,16 @@ def _compute_signal_scores(discord_id, worker_id, days=30):
         .all()
     )
     if voice_sessions:
-        avg_duration = np.mean([v[0] for v in voice_sessions if v[0]])
-        # Flag if avg session > 4 hours (14400s) — unhealthy work pattern
-        signals["voice_creep"] = min(1.0, avg_duration / 14400)
+        avg_duration = float(np.mean([v[0] for v in voice_sessions if v[0]]))
+        dur_ratio = avg_duration / 14400.0
+        bmd_vh = [float(r.voice_hours or 0.0) for r in bmd_rows if (r.voice_hours or 0.0) > 0]
+        life_vh = (
+            float(user_state.lifetime_voice_hours or 0.0) / max(user_state.n_days, 1)
+            if user_state and user_state.n_days > 0
+            else 0.0
+        )
+        rel_ratio = ((float(np.mean(bmd_vh)) / max(life_vh, 0.25)) - 1.0) / 2.0 if bmd_vh and life_vh > 0 else 0.0
+        signals["voice_creep"] = max(0.0, min(1.0, max(dur_ratio, rel_ratio)))
     else:
         signals["voice_creep"] = 0.0
     if signals["voice_creep"] >= 0.5:
@@ -187,7 +263,7 @@ def _compute_signal_scores(discord_id, worker_id, days=30):
             MessageRecord.hour_of_day != None,
             ~MessageRecord.hour_of_day.between(9, 16),
         ).count()
-        current_off_ratio = off_recent / max(total_recent, 1)
+        current_off_ratio = off_recent / max(total_recent, 1) if total_recent > 0 else float(baseline.off_hours_ratio_7d or 0.0)
         spike = current_off_ratio - baseline.off_hours_ratio_90d
         signals["off_hours_spike"] = max(0.0, min(1.0, spike * 3))
     else:
@@ -195,11 +271,20 @@ def _compute_signal_scores(discord_id, worker_id, days=30):
     if signals["off_hours_spike"] >= 0.4:
         triggered.append("off_hours_pattern")
 
-    # 6. pattern_drift — behavioral pattern changed (from baseline)
-    if baseline and baseline.pattern_drift is not None:
-        signals["pattern_drift"] = min(1.0, baseline.pattern_drift)
-    else:
-        signals["pattern_drift"] = 0.0
+    # 6. pattern_drift — combine baseline cosine drift + BehaviorMetricDaily rhythm/cadence signals
+    rhythm_drift = 0.0
+    for r in bmd_rows:
+        if r.extra:
+            try:
+                ex = json.loads(r.extra) if isinstance(r.extra, str) else r.extra
+                sim = ex.get("rhythm_similarity_recent_vs_prior") if isinstance(ex, dict) else None
+                if sim is not None:
+                    rhythm_drift = max(0.0, 1.0 - float(sim))
+                    break
+            except (TypeError, ValueError):
+                pass
+    base_pat = float(baseline.pattern_drift or 0.0) if baseline else 0.0
+    signals["pattern_drift"] = min(1.0, max(base_pat, rhythm_drift))
     if signals["pattern_drift"] >= 0.3:
         triggered.append("pattern_drift")
 
@@ -393,12 +478,20 @@ def score_worker(discord_id, days=30, guild_id=None):
 
 
 def scan_all(days=30):
-    """Score ALL staff members and return flagged workers with full signal data."""
+    """Score ALL non-bot staff members and return flagged workers with full signal data."""
     from database import Worker as WorkerModel
 
+    bot_ids = {
+        m
+        for (m,) in db.session.query(GuildMember.member_id)
+        .filter(GuildMember.is_bot.is_(True))
+        .all()
+    }
     workers = WorkerModel.query.filter(WorkerModel.discord_id != None).all()
     results = []
     for w in workers:
+        if w.discord_id in bot_ids:
+            continue
         try:
             result = score_worker(w.discord_id, days=days)
             if result and result["is_flagged"]:

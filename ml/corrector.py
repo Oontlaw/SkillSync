@@ -1,4 +1,5 @@
 import json
+import math
 import os
 from collections import defaultdict
 from datetime import datetime, timedelta
@@ -6,10 +7,11 @@ from datetime import datetime, timedelta
 import joblib
 import numpy as np
 from sklearn.linear_model import LogisticRegression, Ridge
-from sklearn.model_selection import LeaveOneOut, cross_val_score
+from sklearn.metrics import r2_score
+from sklearn.model_selection import LeaveOneOut, cross_val_predict, cross_val_score
 from sklearn.preprocessing import StandardScaler
 
-from database import PredictionLog, db
+from database import PredictionLog, UserBehaviorState, Worker, db
 
 MODELS_DIR = os.path.join(os.path.dirname(__file__), "models")
 CORRECTOR_MODEL_PATH = os.path.join(MODELS_DIR, "score_corrector.joblib")
@@ -18,24 +20,22 @@ MIN_CORRECTIONS = 5
 
 
 def _log_corrector_prediction(
-    worker_id, original_change, predicted_change, direction, confidence
+    worker_id, original_change, predicted_change, direction, confidence, case_id=None
 ):
-    """Log a corrector recommendation to PredictionLog.
-    Outcome is resolved by resolve_corrector_outcomes() when an AdminCorrection
-    record appears after prediction_time for the same worker_id.
-    """
+    """Log a corrector recommendation to PredictionLog."""
     try:
+        meta = {
+            "worker_id": worker_id,
+            "original_change": original_change,
+            "direction": direction,
+        }
+        if case_id is not None:
+            meta["case_id"] = case_id
         entry = PredictionLog(
             model_name="corrector",
             prediction_value=float(predicted_change),
             confidence=float(confidence),
-            metadata_json=json.dumps(
-                {
-                    "worker_id": worker_id,
-                    "original_change": original_change,
-                    "direction": direction,
-                }
-            ),
+            metadata_json=json.dumps(meta),
             prediction_time=datetime.utcnow(),
         )
         db.session.add(entry)
@@ -104,14 +104,20 @@ def resolve_corrector_outcomes(days_back=30):
             if not worker_id:
                 continue
 
-            actual = (
-                AdminCorrection.query.filter(
-                    AdminCorrection.worker_id == int(worker_id),
-                    AdminCorrection.created_at > log.prediction_time,
-                )
-                .order_by(AdminCorrection.created_at)
-                .first()
+            q = AdminCorrection.query.filter(
+                AdminCorrection.worker_id == int(worker_id),
+                AdminCorrection.created_at > log.prediction_time,
             )
+            orig_ch = meta.get("original_change")
+            actual = None
+            if orig_ch is not None:
+                actual = (
+                    q.filter(AdminCorrection.original_score_change == float(orig_ch))
+                    .order_by(AdminCorrection.created_at)
+                    .first()
+                )
+            if actual is None:
+                actual = q.order_by(AdminCorrection.created_at).first()
 
             if not actual:
                 continue
@@ -133,61 +139,81 @@ def resolve_corrector_outcomes(days_back=30):
     return {"resolved": resolved, "pending_checked": len(pending)}
 
 
+def _worker_lifetime_mean(worker_id):
+    if worker_id is None:
+        return 0.0
+    w = db.session.get(Worker, int(worker_id))
+    if not w or not w.discord_id:
+        return 0.0
+    st = (
+        UserBehaviorState.query.filter_by(discord_id=w.discord_id)
+        .order_by(UserBehaviorState.lifetime_messages.desc())
+        .first()
+    )
+    return float(math.log1p(st.mean_daily_messages)) if st else 0.0
+
+
 def _build_training_data(days=365):
-    """Build feature matrix X and targets from AdminCorrection records.
+    """Build leak-free feature matrix X and targets from AdminCorrection records.
 
-    Features (2-dim):
-      0: abs(original_change)
-      1: worker_past_corrections (strictly prior corrections)
-
-    Do not add features derived from the target: correction_delta encoded
-    corrected_change exactly (corrected = original + delta) and total_score
-    includes this row's own corrected value. Both made LOO-CV meaningless
-    once and will do again.
-
-    Targets:
-      y_reg: corrected_score_change (regression)
-      y_cls: direction label (0=decrease, 1=unchanged, 2=increase)
+    Deduplicates rapid identical/0-delta double-submits within 60s.
+    Features (4-dim, zero target leakage):
+      0: signed original_score_change
+      1: abs(original_score_change)
+      2: worker_past_corrections (strictly prior corrections)
+      3: worker_lifetime_log_daily_msgs (from UserBehaviorState)
     """
-    from database import AdminCorrection, db
+    from database import AdminCorrection
 
-    cutoff_365 = datetime.utcnow() - timedelta(days=days)
-
-    corrections = (
-        AdminCorrection.query.filter(AdminCorrection.created_at >= cutoff_365)
+    cutoff = datetime.utcnow() - timedelta(days=days)
+    raw = (
+        AdminCorrection.query.filter(AdminCorrection.created_at >= cutoff)
         .order_by(AdminCorrection.created_at)
         .all()
     )
+
+    # Deduplicate double-submits & drop degenerate 0-delta retries within 60s
+    corrections = []
+    last_seen = {}
+    for c in raw:
+        key = (c.worker_id, round(c.original_score_change, 4), round(c.corrected_score_change, 4))
+        prev_ts = last_seen.get(key)
+        if prev_ts and (c.created_at - prev_ts).total_seconds() < 60:
+            continue
+        last_seen[key] = c.created_at
+        corrections.append(c)
 
     if len(corrections) < MIN_CORRECTIONS:
         return None, None, None, None, len(corrections)
 
     corr_count = defaultdict(int)
-
+    prior_cache = {}
     X, y_reg, y_cls = [], [], []
     for c in corrections:
         wid = c.worker_id
+        if wid not in prior_cache:
+            prior_cache[wid] = _worker_lifetime_mean(wid)
         delta = c.corrected_score_change - c.original_score_change
         direction = 0 if delta < 0 else (2 if delta > 0 else 1)
 
         X.append(
             [
-                abs(c.original_score_change),
-                corr_count[wid],
+                float(c.original_score_change),
+                abs(float(c.original_score_change)),
+                float(corr_count[wid]),
+                prior_cache[wid],
             ]
         )
         y_reg.append(c.corrected_score_change)
         y_cls.append(direction)
         corr_count[wid] += 1
 
-    return np.array(X), np.array(y_reg), np.array(y_cls), corrections, len(corrections)
+    return np.array(X, dtype=float), np.array(y_reg, dtype=float), np.array(y_cls), corrections, len(corrections)
 
 
 def train(days=365):
-    """Train the score corrector model from AdminCorrection history.
-    Uses Ridge regression (regularized) for magnitude prediction and
-    LogisticRegression for direction classification.
-    Uses Leave-One-Out CV to report realistic R².
+    """Train Ridge + LogisticRegression score corrector with 180d recency weights
+    and honest out-of-fold Leave-One-Out R² via `cross_val_predict`.
     """
     X, y_reg, y_cls, corrections, count = _build_training_data(days=days)
     if X is None or len(y_reg) < MIN_CORRECTIONS:
@@ -196,32 +222,35 @@ def train(days=365):
             "reason": f"Only {count} corrections in DB (need {MIN_CORRECTIONS})",
         }
 
+    now = datetime.utcnow()
+    weights = np.array(
+        [
+            math.exp(-math.log(2.0) * max(0.0, (now - c.created_at).total_seconds() / 86400.0) / 180.0)
+            for c in corrections
+        ],
+        dtype=float,
+    )
+
     scaler = StandardScaler()
     X_scaled = scaler.fit_transform(X)
 
-    # Regression: Ridge with L2 regularization to prevent overfitting
     reg = Ridge(alpha=10.0, random_state=42)
-    reg.fit(X_scaled, y_reg)
+    reg.fit(X_scaled, y_reg, sample_weight=weights)
     train_r2 = float(reg.score(X_scaled, y_reg))
 
-    # CV: Leave-One-Out for realistic generalization estimate (n small)
+    # Pooled out-of-fold LOO R² (avoids NaN of single-sample LOO scoring)
     cv_r2 = None
-    if len(y_reg) >= 3:
+    if len(y_reg) >= 3 and np.var(y_reg) > 0:
         try:
-            cv_scores = cross_val_score(
-                reg, X_scaled, y_reg, cv=LeaveOneOut(), scoring="r2"
-            )
-            cv_scores = cv_scores[~np.isnan(cv_scores)]
-            if len(cv_scores) > 0:
-                cv_r2 = float(np.mean(cv_scores))
+            oof_preds = cross_val_predict(Ridge(alpha=10.0, random_state=42), X_scaled, y_reg, cv=LeaveOneOut())
+            cv_r2 = float(r2_score(y_reg, oof_preds))
         except Exception:
-            pass
+            cv_r2 = None
     if cv_r2 is None or not np.isfinite(cv_r2):
         cv_r2 = train_r2
 
-    # Classification: predict direction (decrease/unchanged/increase)
     cls = LogisticRegression(max_iter=1000, random_state=42)
-    cls.fit(X_scaled, y_cls)
+    cls.fit(X_scaled, y_cls, sample_weight=weights)
     train_acc = float(cls.score(X_scaled, y_cls))
     cv_acc = None
     if len(y_cls) >= 3 and len(np.unique(y_cls)) > 1:
@@ -229,7 +258,11 @@ def train(days=365):
             cv_acc = float(
                 np.mean(
                     cross_val_score(
-                        cls, X_scaled, y_cls, cv=LeaveOneOut(), scoring="accuracy"
+                        LogisticRegression(max_iter=1000, random_state=42),
+                        X_scaled,
+                        y_cls,
+                        cv=LeaveOneOut(),
+                        scoring="accuracy",
                     )
                 )
             )
@@ -240,7 +273,7 @@ def train(days=365):
 
     os.makedirs(MODELS_DIR, exist_ok=True)
     joblib.dump(
-        {"version": 2, "regressor": reg, "classifier": cls}, CORRECTOR_MODEL_PATH
+        {"version": 3, "regressor": reg, "classifier": cls}, CORRECTOR_MODEL_PATH
     )
     joblib.dump(scaler, SCALER_PATH)
 
@@ -254,30 +287,41 @@ def train(days=365):
 
 
 def predict(original_change, worker_id=None, worker_stats=None):
-    """Predict the correct score change given context.
-    If worker_id is provided, stats are fetched from DB.
-    worker_stats can pre-supply a 2-dim feature vector.
-    Returns dict with predicted_change, direction, confidence.
-    """
+    """Predict the correct score change given context."""
     if not os.path.exists(CORRECTOR_MODEL_PATH):
         return None
 
     model_data = joblib.load(CORRECTOR_MODEL_PATH)
-    if model_data.get("version") != 2:
-        return None  # stale 4-dim model, needs retrain
+    version = model_data.get("version")
+    if version not in (2, 3):
+        return None
     scaler = joblib.load(SCALER_PATH)
     reg = model_data["regressor"]
     cls = model_data["classifier"]
 
     if worker_stats is not None:
-        vec = np.array(worker_stats).reshape(1, -1)
-    elif worker_id is not None:
-        from database import AdminCorrection, db
+        vec = np.array(worker_stats, dtype=float).reshape(1, -1)
+    elif version == 3:
+        from database import AdminCorrection
 
-        past_corrections = AdminCorrection.query.filter_by(worker_id=worker_id).count()
-        vec = np.array([[abs(original_change), past_corrections]]).reshape(1, -1)
+        past_corrections = (
+            AdminCorrection.query.filter_by(worker_id=worker_id).count()
+            if worker_id is not None
+            else 0
+        )
+        prior_mean = _worker_lifetime_mean(worker_id)
+        vec = np.array(
+            [[float(original_change), abs(float(original_change)), float(past_corrections), prior_mean]]
+        ).reshape(1, -1)
     else:
-        vec = np.array([[abs(original_change), 0]]).reshape(1, -1)
+        from database import AdminCorrection
+
+        past_corrections = (
+            AdminCorrection.query.filter_by(worker_id=worker_id).count()
+            if worker_id is not None
+            else 0
+        )
+        vec = np.array([[abs(original_change), past_corrections]]).reshape(1, -1)
 
     try:
         vec_scaled = scaler.transform(vec)

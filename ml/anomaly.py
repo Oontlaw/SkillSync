@@ -1,18 +1,32 @@
 import json
+import math
 import os
 from datetime import datetime, timedelta
 
 import joblib
 import numpy as np
 from sklearn.ensemble import IsolationForest
+from sklearn.preprocessing import StandardScaler
 
-from database import PredictionLog, db
+from database import (
+    BehavioralAnomaly,
+    BehaviorMetricDaily,
+    GuildMember,
+    GuildMetricsDaily,
+    MessageRecord,
+    PredictionLog,
+    UserBehaviorBaseline,
+    UserBehaviorState,
+    db,
+)
+from lifetime.privacy import excluded_members
 from ml import model_path
 from ml.features import all_user_feature_vectors, user_anomaly_feature_vector
 
 MODELS_DIR = os.path.join(os.path.dirname(__file__), "models")
 ANOMALY_MODEL_PATH = os.path.join(MODELS_DIR, "anomaly_iforest.joblib")
-ANOMALY_THRESHOLD = -0.15
+ANOMALY_THRESHOLD = -0.15  # fallback when loading legacy v1 uncalibrated models
+PER_GUILD_MIN_USERS = 15
 
 
 def _correction_features(discord_id, days=30):
@@ -38,63 +52,155 @@ def _correction_features(discord_id, days=30):
     return np.array([count, net_delta])
 
 
+def _scoped_baseline(discord_id, guild_id=None):
+    q = UserBehaviorBaseline.query.filter_by(discord_id=discord_id)
+    if guild_id is not None:
+        q = q.filter_by(guild_id=str(guild_id))
+    return q.order_by(UserBehaviorBaseline.updated_at.desc()).first()
+
+
+def _bot_member_ids(guild_id=None):
+    q = db.session.query(GuildMember.member_id).filter(GuildMember.is_bot.is_(True))
+    if guild_id is not None:
+        q = q.filter(GuildMember.guild_id == str(guild_id))
+    return {m for (m,) in q.all()}
+
+
+def _outage_adjusted_gap_z(discord_id, guild_id=None, days=30):
+    """Outage-aware activity ratio/gap feature excluding guild-wide 0-message days."""
+    q = UserBehaviorState.query.filter_by(discord_id=discord_id)
+    if guild_id is not None:
+        q = q.filter_by(guild_id=str(guild_id))
+    state = q.order_by(UserBehaviorState.lifetime_messages.desc()).first()
+    if not state or state.n_days < 2:
+        return 0.0, {}
+    target_gid = state.guild_id
+    today = datetime.utcnow().date()
+    cutoff_date = today - timedelta(days=days)
+    active_guild_days = {
+        d
+        for (d,) in db.session.query(GuildMetricsDaily.date)
+        .filter(
+            GuildMetricsDaily.guild_id == target_gid,
+            GuildMetricsDaily.date >= cutoff_date,
+            GuildMetricsDaily.messages > 0,
+        )
+        .all()
+    }
+    bmd_rows = BehaviorMetricDaily.query.filter(
+        BehaviorMetricDaily.guild_id == target_gid,
+        BehaviorMetricDaily.user_id == discord_id,
+        BehaviorMetricDaily.date >= cutoff_date,
+    ).all()
+    recent_msgs = [
+        float(r.messages or 0)
+        for r in bmd_rows
+        if (not active_guild_days or r.date in active_guild_days)
+    ]
+    recent_mean = float(np.mean(recent_msgs)) if recent_msgs else 0.0
+    std_d = math.sqrt(max(0.0, state.m2_daily_messages / max(state.n_days, 1)))
+    gap_z = max(-3.0, min(3.0, (recent_mean - state.mean_daily_messages) / max(std_d, 1.0))) / 3.0
+    reason_hints = {
+        "recent_active_mean": round(recent_mean, 2),
+        "lifetime_active_mean": round(state.mean_daily_messages, 2),
+        "outage_days_excluded": len(active_guild_days),
+    }
+    return float(gap_z), reason_hints
+
+
+def _reason_vector(vec_32, baseline, gap_z):
+    reasons = {}
+    if baseline:
+        if abs(baseline.volume_drift or 0.0) > 1.5:
+            reasons["volume_drift"] = round(float(baseline.volume_drift), 3)
+        if (baseline.pattern_drift or 0.0) > 0.25:
+            reasons["pattern_drift"] = round(float(baseline.pattern_drift), 3)
+    if abs(gap_z) > 0.4:
+        reasons["gap_adjusted_z"] = round(float(gap_z * 3.0), 3)
+    if vec_32[28] > 0.15:
+        reasons["admin_override_rate"] = round(float(vec_32[28]), 3)
+    return reasons
+
+
 def all_user_vectors_with_corrections(days=30, min_msgs=10, guild_id=None):
     """Build feature matrix augmented with correction + baseline drift signals.
-    Dimensions: 28 (base) + 2 (corrections) + 2 (drift) = 32."""
-    from database import UserBehaviorBaseline
+    Dimensions: 28 (base) + 2 (corrections) + 2 (drift) = 32.
+    Excludes bots and opted-out / departed-erased members.
+    """
+    excluded = {did for (_g, did) in excluded_members([str(guild_id)] if guild_id else None)}
+    bots = _bot_member_ids(guild_id=guild_id)
 
     X, ids = all_user_feature_vectors(days=days, min_msgs=min_msgs, guild_id=guild_id)
     if X.shape[0] == 0:
-        return X, ids
-    augs = []
-    for did in ids:
+        return np.empty((0, 32)), []
+    kept_X, kept_ids = [], []
+    for row, did in zip(X, ids):
+        if did in excluded or did in bots:
+            continue
         corr = _correction_features(did, days)
-        # Drift features from long-term baseline
-        baseline = (
-            UserBehaviorBaseline.query.filter_by(discord_id=did)
-            .order_by(UserBehaviorBaseline.updated_at.desc())
-            .first()
-        )
+        baseline = _scoped_baseline(did, guild_id=guild_id)
         if baseline:
             volume_drift = min(1.0, max(-1.0, baseline.volume_drift or 0.0))
             pattern_drift = min(1.0, baseline.pattern_drift or 0.0)
         else:
-            volume_drift = 0.0
+            gap_z, _ = _outage_adjusted_gap_z(did, guild_id=guild_id, days=days)
+            volume_drift = gap_z
             pattern_drift = 0.0
-        augs.append(np.array([corr[0], corr[1], volume_drift, pattern_drift]))
-    X_aug = np.concatenate([X, np.array(augs)], axis=1)
-    return X_aug, ids
+        kept_X.append(np.concatenate([row, [corr[0], corr[1], volume_drift, pattern_drift]]))
+        kept_ids.append(did)
+    if not kept_X:
+        return np.empty((0, 32)), []
+    return np.array(kept_X), kept_ids
 
 
-def _log_anomaly_prediction(discord_id, score, is_anomaly, severity):
-    """Log a single anomaly prediction to PredictionLog."""
+def _log_anomaly_prediction(
+    discord_id, score, is_anomaly, severity, threshold=ANOMALY_THRESHOLD,
+    guild_id=None, reason_vec=None, entity_id=None,
+):
+    """Log a single anomaly prediction to PredictionLog and return its row id."""
     try:
+        meta = {
+            "discord_id": discord_id,
+            "is_anomaly": is_anomaly,
+            "severity": severity,
+            "threshold": round(float(threshold), 5),
+        }
+        if guild_id is not None:
+            meta["guild_id"] = str(guild_id)
+        if reason_vec:
+            meta["reason_vector"] = reason_vec
+        if entity_id is not None:
+            meta["entity_id"] = entity_id
         entry = PredictionLog(
             model_name="anomaly",
             prediction_value=float(score),
             confidence=float(
-                min(1.0, max(0.0, abs(score) / max(abs(ANOMALY_THRESHOLD), 0.01)))
+                min(1.0, max(0.0, abs(score - threshold) / max(abs(threshold), 0.05)))
             ),
-            metadata_json=json.dumps(
-                {
-                    "discord_id": discord_id,
-                    "is_anomaly": is_anomaly,
-                    "severity": severity,
-                    "threshold": ANOMALY_THRESHOLD,
-                }
-            ),
+            metadata_json=json.dumps(meta),
             prediction_time=datetime.utcnow(),
         )
         db.session.add(entry)
         db.session.commit()
+        return entry.id
     except Exception as e:
         print(f"[anomaly] PredictionLog write failed: {e}")
+        return None
 
 
-def train(min_msgs=10, days=30, contamination=0.1, guild_id=None):
-    """Train Isolation Forest on per-user message behavior + correction + drift features.
-    Feature dimension: 32 (28 base + 2 correction + 2 drift).
-    If guild_id is provided, trains a per-guild model using only that guild's data."""
+def _unpack_bundle(loaded):
+    if isinstance(loaded, dict) and "model" in loaded:
+        return (
+            loaded["model"],
+            loaded.get("scaler"),
+            float(loaded.get("threshold", ANOMALY_THRESHOLD)),
+            float(loaded.get("min_score", -0.3)),
+        )
+    return loaded, None, ANOMALY_THRESHOLD, -0.3
+
+
+def train(min_msgs=10, days=30, contamination=0.08, guild_id=None):
+    """Train quantile-calibrated, scaled Isolation Forest on 32-dim features."""
     X, ids = all_user_vectors_with_corrections(
         days=days, min_msgs=min_msgs, guild_id=guild_id
     )
@@ -103,109 +209,113 @@ def train(min_msgs=10, days=30, contamination=0.1, guild_id=None):
             "status": "skipped",
             "reason": f"Only {X.shape[0]} users with sufficient data",
         }
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(X)
     model = IsolationForest(
-        n_estimators=100,
+        n_estimators=150,
         contamination=contamination,
         random_state=42,
         n_jobs=-1,
     )
-    model.fit(X)
+    model.fit(X_scaled)
+    scores = model.decision_function(X_scaled)
+    threshold = float(np.quantile(scores, contamination))
+    min_score = float(np.min(scores))
+    n_anomalies = int((scores <= threshold).sum())
+
     os.makedirs(MODELS_DIR, exist_ok=True)
     path = model_path("anomaly", guild_id) if guild_id else ANOMALY_MODEL_PATH
-    joblib.dump(model, path)
-    scores = model.decision_function(X)
-    n_anomalies = int((scores < ANOMALY_THRESHOLD).sum())
+    bundle = {
+        "version": 2,
+        "model": model,
+        "scaler": scaler,
+        "threshold": threshold,
+        "min_score": min_score,
+        "contamination": contamination,
+    }
+    joblib.dump(bundle, path)
     return {
         "status": "trained",
         "users": len(ids),
         "anomalies_found": n_anomalies,
         "feature_dims": 32,
-        "threshold": ANOMALY_THRESHOLD,
+        "threshold": round(threshold, 4),
         "model_path": path,
     }
 
 
 def predict(discord_id, days=30, guild_id=None):
-    """Score a single user for anomalous behavior.
-    Feature dimension: 32 (28 base + 2 correction + 2 drift).
-    If guild_id is provided, loads the per-guild model and tags the anomaly with that guild.
-    Returns dict with anomaly_score (lower = more anomalous), is_anomaly, severity."""
-    from database import UserBehaviorBaseline
-
+    """Score a single user with calibrated quantile cutoff & reason vector."""
+    if discord_id in _bot_member_ids(guild_id=guild_id):
+        return None
     path = model_path("anomaly", guild_id) if guild_id else ANOMALY_MODEL_PATH
     if not os.path.exists(path):
-        # Fall back to global model if no per-guild model
         path = ANOMALY_MODEL_PATH
         if not os.path.exists(path):
             return None
-    model = joblib.load(path)
+    model, scaler, threshold, min_score = _unpack_bundle(joblib.load(path))
 
-    # Get base feature vector (28-dim)
     vec = user_anomaly_feature_vector(discord_id, days, guild_id=guild_id)
     if vec is None:
         return None
 
-    # Append correction features (2-dim) + drift features (2-dim) = 32 total
     try:
         correction_vec = _correction_features(discord_id, days)
-        baseline = UserBehaviorBaseline.query.filter_by(discord_id=discord_id).first()
+        baseline = _scoped_baseline(discord_id, guild_id=guild_id)
+        gap_z, _ = _outage_adjusted_gap_z(discord_id, guild_id=guild_id, days=days)
         volume_drift = (
-            min(1.0, max(-1.0, baseline.volume_drift or 0.0)) if baseline else 0.0
+            min(1.0, max(-1.0, baseline.volume_drift or 0.0)) if baseline else gap_z
         )
         pattern_drift = min(1.0, baseline.pattern_drift or 0.0) if baseline else 0.0
-        drift_vec = np.array([volume_drift, pattern_drift])
-        vec = np.concatenate([vec, correction_vec, drift_vec])
+        vec = np.concatenate([vec, correction_vec, np.array([volume_drift, pattern_drift])])
     except Exception as e:
         print(f"[anomaly] Failed to append features: {e}")
         return None
 
-    # Verify feature count matches model expectations
     if vec.shape[0] != 32:
-        print(
-            f"[anomaly] Feature vector dimension mismatch: expected 32, got {vec.shape[0]}"
-        )
         return None
 
-    vec = vec.reshape(1, -1)
-    score = float(model.decision_function(vec)[0])
-    is_anomaly = score < ANOMALY_THRESHOLD
-    # Convert raw score to 0-100 severity
-    severity = (
-        min(100, max(0, int((ANOMALY_THRESHOLD - score) * 100))) if is_anomaly else 0
-    )
+    reasons = _reason_vector(vec, baseline, gap_z)
+    X_in = scaler.transform(vec.reshape(1, -1)) if scaler is not None else vec.reshape(1, -1)
+    score = float(model.decision_function(X_in)[0])
+    is_anomaly = score <= threshold
+    span = max(abs(threshold - min_score), 0.05)
+    severity = min(100, max(10, int(((threshold - score) / span) * 100))) if is_anomaly else 0
     result = {
         "anomaly_score": round(score, 4),
         "is_anomaly": bool(is_anomaly),
         "severity": severity,
-        "threshold": ANOMALY_THRESHOLD,
+        "threshold": round(threshold, 4),
+        "reason_vector": reasons,
     }
-    _log_anomaly_prediction(discord_id, score, is_anomaly, severity)
+    entity_id = None
     if is_anomaly:
-        # Also create a BehavioralAnomaly record for dashboard feedback loop
-        from database import BehavioralAnomaly
-
         existing = BehavioralAnomaly.query.filter_by(
             discord_id=discord_id, anomaly_type="ml_anomaly", cleared_at=None
         ).first()
         if not existing:
-            db.session.add(
-                BehavioralAnomaly(
-                    discord_id=discord_id,
-                    guild_id=guild_id,
-                    anomaly_type="ml_anomaly",
-                    severity=severity,
-                    details=f"ML-detected behavioral anomaly (score: {round(score, 4)})",
-                    source="discord",
-                )
+            existing = BehavioralAnomaly(
+                discord_id=discord_id,
+                guild_id=guild_id,
+                anomaly_type="ml_anomaly",
+                severity=severity,
+                details=f"ML-detected behavioral anomaly (score: {round(score, 4)})",
+                source="discord",
             )
-            db.session.commit()
+            db.session.add(existing)
+            db.session.flush()
+        entity_id = existing.id
+    log_id = _log_anomaly_prediction(
+        discord_id, score, is_anomaly, severity, threshold=threshold,
+        guild_id=guild_id, reason_vec=reasons, entity_id=entity_id,
+    )
+    if log_id is not None:
+        result["prediction_log_id"] = log_id
     return result
 
 
 def scan_all(min_msgs=10, days=30, guild_id=None):
-    """Score all users and return list of anomalies found.
-    Feature dimension: 32 (28 base + 2 correction + 2 drift).
-    Also writes cross-model anomaly counts to UserBehaviorBaseline."""
+    """Score all non-bot users and return anomalies with reason vectors & entity linkage."""
     X, ids = all_user_vectors_with_corrections(
         days=days, min_msgs=min_msgs, guild_id=guild_id
     )
@@ -214,49 +324,58 @@ def scan_all(min_msgs=10, days=30, guild_id=None):
         path = ANOMALY_MODEL_PATH
     if X.shape[0] < 5 or not os.path.exists(path):
         return []
-    model = joblib.load(path)
-    scores = model.decision_function(X)
+    model, scaler, threshold, min_score = _unpack_bundle(joblib.load(path))
+    X_in = scaler.transform(X) if scaler is not None else X
+    scores = model.decision_function(X_in)
+    span = max(abs(threshold - min_score), 0.05)
+
     results = []
     anomaly_counts = {}
     for i, did in enumerate(ids):
-        if scores[i] < ANOMALY_THRESHOLD:
-            severity = min(100, max(0, int((ANOMALY_THRESHOLD - scores[i]) * 100)))
-            _log_anomaly_prediction(did, scores[i], True, severity)
-            # Also create a BehavioralAnomaly record for dashboard feedback loop
-            from database import BehavioralAnomaly
+        score = float(scores[i])
+        if score <= threshold:
+            severity = min(100, max(10, int(((threshold - score) / span) * 100)))
+            baseline = _scoped_baseline(did, guild_id=guild_id)
+            gap_z, _ = _outage_adjusted_gap_z(did, guild_id=guild_id, days=days)
+            reasons = _reason_vector(X[i], baseline, gap_z)
 
             existing = BehavioralAnomaly.query.filter_by(
                 discord_id=did, anomaly_type="ml_anomaly", cleared_at=None
             ).first()
             if not existing:
-                db.session.add(
-                    BehavioralAnomaly(
-                        discord_id=did,
-                        guild_id=guild_id,
-                        anomaly_type="ml_anomaly",
-                        severity=severity,
-                        details=f"ML-detected behavioral anomaly (score: {round(float(scores[i]), 4)})",
-                        source="discord",
-                    )
+                existing = BehavioralAnomaly(
+                    discord_id=did,
+                    guild_id=guild_id,
+                    anomaly_type="ml_anomaly",
+                    severity=severity,
+                    details=f"ML-detected behavioral anomaly (score: {round(score, 4)})",
+                    source="discord",
                 )
+                db.session.add(existing)
+                db.session.flush()
+            log_id = _log_anomaly_prediction(
+                did, score, True, severity, threshold=threshold,
+                guild_id=guild_id, reason_vec=reasons, entity_id=existing.id,
+            )
             results.append(
                 {
                     "discord_id": did,
-                    "anomaly_score": round(float(scores[i]), 4),
+                    "guild_id": guild_id,
+                    "anomaly_score": round(score, 4),
                     "severity": severity,
-                    "threshold": ANOMALY_THRESHOLD,
+                    "threshold": round(threshold, 4),
+                    "reason_vector": reasons,
+                    "prediction_log_id": log_id,
                 }
             )
             anomaly_counts[did] = anomaly_counts.get(did, 0) + 1
 
     db.session.commit()
 
-    # Update cross-model signals in UserBehaviorBaseline
+    # Update cross-model signals scoped to guild when available
     try:
-        from database import UserBehaviorBaseline
-
         for did, count in anomaly_counts.items():
-            baseline = UserBehaviorBaseline.query.filter_by(discord_id=did).first()
+            baseline = _scoped_baseline(did, guild_id=guild_id)
             if baseline:
                 baseline.recent_anomaly_count = count
         db.session.commit()
@@ -319,14 +438,22 @@ def resolve_anomaly_outcomes(days_back=30):
     resolved = 0
     for log in pending:
         meta = json.loads(log.metadata_json) if log.metadata_json else {}
+        entity_id = meta.get("entity_id")
         discord_id = meta.get("discord_id")
-        if discord_id is None:
-            continue
-        anomaly = BehavioralAnomaly.query.filter_by(
-            discord_id=discord_id,
-            anomaly_type="ml_anomaly",
-            detected_at=log.prediction_time,
-        ).first()
+        anomaly = None
+        if entity_id is not None:
+            anomaly = db.session.get(BehavioralAnomaly, int(entity_id))
+        if anomaly is None and discord_id is not None:
+            anomaly = (
+                BehavioralAnomaly.query.filter(
+                    BehavioralAnomaly.discord_id == discord_id,
+                    BehavioralAnomaly.anomaly_type == "ml_anomaly",
+                    BehavioralAnomaly.feedback.isnot(None),
+                    BehavioralAnomaly.detected_at >= log.prediction_time - timedelta(days=1),
+                )
+                .order_by(BehavioralAnomaly.detected_at.desc())
+                .first()
+            )
         if anomaly and anomaly.feedback:
             log.actual_value = 1 if anomaly.feedback == "confirmed" else 0
             log.outcome_time = datetime.utcnow()

@@ -2238,12 +2238,11 @@ def ml_forecast_guild(guild_id):
 @observer_bp.route("/observer/ml/resolve", methods=["POST"])
 @require_api_key
 def ml_resolve_outcomes():
-    """Resolve pending predictions — compare forecast vs actual."""
-    days_back = request.json.get("days_back", 7) if request.is_json else 7
-    from ml.forecast import resolve_outcomes
+    """Resolve pending predictions across all ML models."""
+    from ml.engine import resolve_all_outcomes
 
-    resolved = resolve_outcomes(days_back=days_back)
-    return jsonify({"resolved": resolved})
+    results = resolve_all_outcomes()
+    return jsonify({"resolved": results.get("forecast_resolved", 0), "details": results})
 
 
 @observer_bp.route("/observer/ml/accuracy", methods=["GET"])
@@ -2306,8 +2305,7 @@ def ml_scan_anomalies():
 @observer_bp.route("/observer/ml/burnout-scan", methods=["POST"])
 @require_api_key
 def ml_scan_burnout():
-    """Run ML-based burnout risk detection across all workers.
-    Replaces heuristic scoring with Isolation Forest on staff feature vectors."""
+    """Run weighted-signal burnout risk scan across all non-bot workers."""
     now = datetime.utcnow()
     flagged = ml_burnout.scan_all()
     from database import BurnoutRisk, Worker
@@ -2315,22 +2313,26 @@ def ml_scan_burnout():
     updated = 0
     for fb in flagged:
         existing = BurnoutRisk.query.filter_by(worker_id=fb["worker_id"]).first()
-        signals_str = ",".join(fb["signals"]) if fb["signals"] else None
+        signals_str = json.dumps(fb["signals"]) if fb.get("signals") else None
+        sig_scores = fb.get("signal_scores") or {}
         if existing:
             existing.score = fb["burnout_score"]
-            existing.anomaly_freq = 0  # Not used in ML mode
-            existing.volume_volatility = 0
-            existing.reversal_rate = 0
-            existing.voice_creep = 0
+            existing.anomaly_freq = float(sig_scores.get("anomaly_freq", 0.0))
+            existing.volume_volatility = float(sig_scores.get("volume_drop", 0.0))
+            existing.reversal_rate = float(sig_scores.get("reversal_rate", 0.0))
+            existing.voice_creep = float(sig_scores.get("voice_creep", 0.0))
             existing.signals = signals_str
             existing.detected_at = now
         else:
-            w = db.session.get(Worker, fb["worker_id"])
             br = BurnoutRisk(
                 worker_id=fb["worker_id"],
                 discord_id=fb["discord_id"],
                 name=fb["name"],
                 score=fb["burnout_score"],
+                anomaly_freq=float(sig_scores.get("anomaly_freq", 0.0)),
+                volume_volatility=float(sig_scores.get("volume_drop", 0.0)),
+                reversal_rate=float(sig_scores.get("reversal_rate", 0.0)),
+                voice_creep=float(sig_scores.get("voice_creep", 0.0)),
                 signals=signals_str,
             )
             db.session.add(br)

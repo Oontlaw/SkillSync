@@ -2,22 +2,23 @@
 Work-specific anomaly detection and burnout detection.
 
 Uses Isolation Forest on work feature vectors from ml/work_features.py.
-Completely separate from ml/anomaly.py and ml/burnout.py (which operate on
-Discord data). Models are saved per org_id for tenant isolation.
+Saves per-org calibrated models (`work_anomaly_{org_id}.joblib`).
 """
 
 import os
+from datetime import datetime, timedelta
 
 import joblib
 import numpy as np
 from sklearn.ensemble import IsolationForest
+from sklearn.preprocessing import StandardScaler
 
-from database import BehavioralAnomaly, Worker, WorkerIdentity, db
+from database import BehavioralAnomaly, Task, Worker, WorkerIdentity, db
 from ml import model_path
 from ml.work_features import all_work_feature_vectors, work_feature_vector_for_worker
 
 MODELS_DIR = os.path.join(os.path.dirname(__file__), "models")
-WORK_ANOMALY_THRESHOLD = -0.15
+WORK_ANOMALY_THRESHOLD = -0.15  # legacy fallback
 
 BURNOUT_SIGNALS = {
     "late_ratio_threshold": 0.4,
@@ -28,15 +29,12 @@ BURNOUT_SIGNALS = {
 
 
 def _severity_float(severity_str: str) -> float:
-    """Map severity label to float for BehavioralAnomaly.severity column."""
-    mapping = {"high": 0.7, "medium": 0.4, "low": 0.2, "none": 0.0}
+    """Map severity label to 0-100 scale consistent with community BehavioralAnomaly."""
+    mapping = {"high": 70.0, "medium": 40.0, "low": 20.0, "none": 0.0}
     return mapping.get(severity_str, 0.0)
 
 
 def _discord_id_for_worker(worker_id: int) -> str:
-    """Get a discord_id for the BehavioralAnomaly record.
-    Uses the worker's own discord_id if available, otherwise a synthetic key.
-    """
     worker = db.session.get(Worker, worker_id)
     if worker and worker.discord_id:
         return worker.discord_id
@@ -46,13 +44,7 @@ def _discord_id_for_worker(worker_id: int) -> str:
 def train(
     org_id: int, days: int = 30, min_tasks: int = 3, contamination: float = 0.1
 ) -> dict:
-    """
-    Train per-org Isolation Forest on work feature vectors.
-
-    Model is saved to ml/models/work_anomaly_{org_id}.joblib.
-
-    Returns dict with status, worker count, and anomalies found.
-    """
+    """Train per-org quantile-calibrated Isolation Forest on 15-dim work vectors."""
     X, worker_ids = all_work_feature_vectors(org_id, days=days, min_tasks=min_tasks)
 
     if X.shape[0] < 3:
@@ -62,33 +54,33 @@ def train(
             "org_id": org_id,
         }
 
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(X)
     model = IsolationForest(
         n_estimators=100, contamination=contamination, random_state=42
     )
-    model.fit(X)
+    model.fit(X_scaled)
+    scores = model.decision_function(X_scaled)
+    threshold = float(np.quantile(scores, contamination))
+    anomalies = int(np.sum(scores <= threshold))
 
     os.makedirs(MODELS_DIR, exist_ok=True)
-    joblib.dump(model, model_path("work_anomaly", org_id))
-
-    predictions = model.predict(X)
-    anomalies = int(np.sum(predictions == -1))
+    joblib.dump(
+        {"version": 2, "model": model, "scaler": scaler, "threshold": threshold},
+        model_path("work_anomaly", org_id),
+    )
 
     return {
         "status": "trained",
         "org_id": org_id,
         "workers": X.shape[0],
         "anomalies_found": anomalies,
+        "threshold": round(threshold, 4),
     }
 
 
 def predict(worker_id: int, org_id: int, days: int = 30) -> dict:
-    """
-    Score a worker for anomalous work behaviour.
-
-    Loads the org's trained Isolation Forest model.
-
-    Returns dict with worker_id, anomaly_score, is_anomaly, severity, features.
-    """
+    """Score a worker for anomalous work behaviour."""
     mpath = model_path("work_anomaly", org_id)
     if not os.path.exists(mpath):
         return {
@@ -97,18 +89,24 @@ def predict(worker_id: int, org_id: int, days: int = 30) -> dict:
             "is_anomaly": False,
         }
 
-    model = joblib.load(mpath)
+    loaded = joblib.load(mpath)
+    is_v2 = isinstance(loaded, dict) and loaded.get("version") == 2
+    model = loaded["model"] if is_v2 else loaded
+    scaler = loaded.get("scaler") if is_v2 else None
+    threshold = float(loaded.get("threshold", WORK_ANOMALY_THRESHOLD)) if is_v2 else WORK_ANOMALY_THRESHOLD
+
     fv = work_feature_vector_for_worker(worker_id, org_id, days=days)
+    if not is_v2 and fv.shape[0] > 10:
+        fv_in = fv[:10].reshape(1, -1)
+    else:
+        fv_in = scaler.transform(fv.reshape(1, -1)) if scaler is not None else fv.reshape(1, -1)
 
-    fv_2d = fv.reshape(1, -1)
-    score = float(model.decision_function(fv_2d)[0])
-    pred = int(model.predict(fv_2d)[0])
+    score = float(model.decision_function(fv_in)[0])
+    is_anomaly = score <= threshold
 
-    is_anomaly = pred == -1 and score < WORK_ANOMALY_THRESHOLD
-
-    if score < -0.3:
+    if is_anomaly and score <= threshold - 0.12:
         severity = "high"
-    elif score < -0.2:
+    elif is_anomaly and score <= threshold - 0.05:
         severity = "medium"
     elif is_anomaly:
         severity = "low"
@@ -118,22 +116,14 @@ def predict(worker_id: int, org_id: int, days: int = 30) -> dict:
     return {
         "worker_id": worker_id,
         "anomaly_score": round(score, 4),
-        "is_anomaly": is_anomaly,
+        "is_anomaly": bool(is_anomaly),
         "severity": severity,
         "features": fv.tolist(),
     }
 
 
 def run_org_scan(org_id: int) -> list:
-    """
-    Run predict() for every worker in the org.
-
-    For each anomaly found:
-    - Writes a BehavioralAnomaly record with source='work_engine'
-    - Fires award_work_points(worker_id, 'work_anomaly_detected')
-
-    Returns list of anomaly result dicts.
-    """
+    """Scan org workers idempotently — never re-deduct points for an already-open anomaly."""
     identities = WorkerIdentity.query.filter_by(org_id=org_id, is_active=True).all()
     worker_ids = [i.worker_id for i in identities if i.worker_id]
 
@@ -142,8 +132,21 @@ def run_org_scan(org_id: int) -> list:
         try:
             result = predict(wid, org_id)
             if result.get("is_anomaly"):
+                did = _discord_id_for_worker(wid)
+                existing = BehavioralAnomaly.query.filter_by(
+                    discord_id=did,
+                    anomaly_type="work_anomaly",
+                    cleared_at=None,
+                ).first()
+                if existing:
+                    existing.severity = _severity_float(result["severity"])
+                    result["anomaly_id"] = existing.id
+                    result["deduplicated"] = True
+                    results.append(result)
+                    continue
+
                 anomaly = BehavioralAnomaly(
-                    discord_id=_discord_id_for_worker(wid),
+                    discord_id=did,
                     guild_id=None,
                     anomaly_type="work_anomaly",
                     severity=_severity_float(result["severity"]),
@@ -171,20 +174,20 @@ def run_org_scan(org_id: int) -> list:
     return results
 
 
+def _had_prior_streak(worker_id: int, now: datetime) -> bool:
+    """Return True if worker had >=7 completed tasks in the prior 30-day window."""
+    cutoff = now - timedelta(days=30)
+    completed_recent = Task.query.filter(
+        Task.worker_id == worker_id,
+        Task.status == "completed",
+        Task.completed_at >= cutoff,
+    ).count()
+    return completed_recent >= 7
+
+
 def detect_work_burnout(worker_id: int, org_id: int, days: int = 30) -> dict:
-    """
-    Heuristic burnout check using work feature vector only.
-
-    Checks four signals:
-    - late_ratio > 40 %
-    - miss_acceleration > 0.3
-    - declining score slope < -0.2
-    - streak collapsed to 0 after being 7+
-
-    Returns dict with burnout_risk (none/low/medium/high) and triggered signals.
-    """
+    """Heuristic burnout check using work + consent-gated prior features."""
     fv = work_feature_vector_for_worker(worker_id, org_id, days=days)
-
     signals = []
 
     if fv[6] > BURNOUT_SIGNALS["late_ratio_threshold"]:
@@ -198,7 +201,7 @@ def detect_work_burnout(worker_id: int, org_id: int, days: int = 30) -> dict:
 
     if BURNOUT_SIGNALS["streak_collapse"]:
         streak = int(fv[4] * 30)
-        if streak == 0:
+        if streak == 0 and _had_prior_streak(worker_id, datetime.utcnow()):
             signals.append("streak_collapse")
 
     if len(signals) >= 3:

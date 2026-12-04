@@ -1774,6 +1774,10 @@ def interaction_graph_data():
         n["betweenness"] = bridges.get(n["id"], 0.0)
     community_count = len({n["community"] for n in nodes})
 
+    from ml.graph_ml import enrich_interaction_graph
+
+    graph_ml_info = enrich_interaction_graph(guild_ids, nodes, links)
+
     return jsonify(
         {
             "guild_id": guild_id,
@@ -1782,6 +1786,7 @@ def interaction_graph_data():
             "forming_pairs": forming,
             "min_sample": MIN_PAIR_SAMPLE,
             "community_count": community_count,
+            "ml": graph_ml_info,
             "generated_at": datetime.utcnow().isoformat(),
         }
     )

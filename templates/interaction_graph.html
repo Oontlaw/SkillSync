@@ -157,7 +157,7 @@ endblock %} {% block content %}
             of pings (thicker &amp; brighter = more interaction) · petrol = interact
             more than expected · red = less than expected · brighter fill = online
             now. Pairs under 10 pings are never drawn; the quietest quarter of
-            remaining pairs are hidden until you hover a member. Search focuses a
+            remaining pairs are hidden until you hover a member · dashed edge = ML fade risk &ge; 60%. Search focuses a
             member and zooms to them; click the background to clear. Pairwise
             unaddressed (responsiveness) data is
             <a href="/responsiveness" style="color: var(--accent)">admin-only</a>
@@ -231,6 +231,9 @@ endblock %} {% block content %}
                     streak: l.streak,
                     voice: l.voice,
                     conversations: l.conversations,
+                    shift_label: l.shift_label,
+                    shift_score: l.shift_score,
+                    fade_risk: l.fade_risk,
                 };
             });
         }
@@ -384,7 +387,10 @@ endblock %} {% block content %}
                     .join("line")
                     .attr("stroke", function (l) { return l.affinity >= 0 ? C.positive : C.negative; })
                     .attr("stroke-width", function (l) { return 1 + 5.5 * edgeW(l); })
-                    .attr("stroke-opacity", function (l) { return 0.12 + 0.55 * edgeW(l); });
+                    .attr("stroke-opacity", function (l) { return 0.12 + 0.55 * edgeW(l); })
+                    .attr("stroke-dasharray", function (l) {
+                        return (l.fade_risk != null && l.fade_risk >= 0.6) ? "5,4" : null;
+                    });
                 // tooltip appended AFTER capturing the selection — .append()
                 // rebinds it, and tick would otherwise position tooltips
                 linkSel.append("title").text(function (l) {
@@ -404,6 +410,10 @@ endblock %} {% block content %}
                         t += " · " + l.voice + " shared voice sessions";
                     if (l.conversations)
                         t += " · " + l.conversations + " conversations";
+                    if (l.shift_label && l.shift_label !== "Steady")
+                        t += " · shift: " + l.shift_label;
+                    if (l.fade_risk != null)
+                        t += " · ML fade risk " + Math.round(l.fade_risk * 100) + "%";
                     return t;
                 });
 
@@ -443,6 +453,8 @@ endblock %} {% block content %}
                     .attr("cursor", "pointer");
                 nodeSel.append("title").text(function (d) {
                     var t = d.name + " · " + (d.activity || 0) + " messages · " + (degree[d.id] || 0) + " connections";
+                    if (d.collab_role)
+                        t += " · role: " + d.collab_role;
                     if (commLabels.length > 1)
                         t += " · community " + (commLabels.indexOf(d.community) + 1);
                     if (d.betweenness > 0.15)

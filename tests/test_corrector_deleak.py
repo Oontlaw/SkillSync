@@ -26,7 +26,7 @@ def test_corrector_feature_builder_is_leak_free(app):
         db.session.commit()
 
         X, y_reg, y_cls, corrections, count = _build_training_data()
-        assert X is not None and X.shape[1] == 2  # abs(original), past count
+        assert X is not None and X.shape[1] == 4  # signed original, abs(original), past count, lifetime prior
 
         deltas = np.array(
             [c.corrected_score_change - c.original_score_change for c in corrections]

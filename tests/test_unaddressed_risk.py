@@ -61,7 +61,7 @@ def test_train_persists_model_and_honest_metrics(app, monkeypatch, tmp_path):
         assert ap is not None and 0.0 <= ap <= 1.0
 
         stats = unaddressed.get_stats()
-        assert stats["trained"] is True and stats["version"] == 1
+        assert stats["trained"] is True and stats["version"] >= 2
         assert stats["n_samples"] == result["samples"]
 
 

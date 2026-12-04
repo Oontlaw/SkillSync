@@ -14,8 +14,8 @@ from datetime import datetime, timedelta
 
 import numpy as np
 
-from database import ModelRegistry, db
-from ml import anomaly, burnout, corrector, federated, forecast, growth
+from database import GuildInfo, MessageRecord, ModelRegistry, db
+from ml import anomaly, burnout, corrector, federated, forecast, graph_ml, growth, unaddressed
 
 MODELS_DIR = os.path.join(os.path.dirname(__file__), "models")
 TRAINING_HISTORY_PATH = os.path.join(MODELS_DIR, "training_history.json")
@@ -70,6 +70,14 @@ def resolve_all_outcomes():
         results["corrector"] = resolve_corrector_outcomes(days_back=30)
     except Exception as e:
         results["corrector"] = {"error": str(e)}
+    try:
+        results["unaddressed"] = unaddressed.resolve_unaddressed_outcomes(days_back=30)
+    except Exception as e:
+        results["unaddressed"] = {"error": str(e)}
+    try:
+        results["growth"] = growth.resolve_outcomes()
+    except Exception as e:
+        results["growth"] = {"error": str(e)}
     return results
 
 
@@ -221,7 +229,7 @@ def _register_if_trained(model_name, result, artifact_path, *, days, **kwargs):
     )
 
 
-def train_growth_all(days=90):
+def train_growth_all(days=None):
     """Train and register join/leave models for every guild."""
     from database import GuildInfo
 
@@ -235,7 +243,7 @@ def train_growth_all(days=90):
                         f"growth_{target}",
                         growth.model_path("growth", guild.guild_id, target),
                         result[target],
-                        train_days=days,
+                        train_days=days or 365,
                         guild_id=guild.guild_id,
                         n_samples=result[target].get("samples"),
                     )
@@ -270,7 +278,7 @@ def train_all(days=30, min_msgs=10):
     except Exception as e:
         results["outcome_resolution"] = {"error": str(e)}
 
-    # 1. Anomaly detection
+    # 1. Anomaly detection (global + per-guild for guilds with >= 15 active users)
     try:
         results["anomaly"] = anomaly.train(min_msgs=min_msgs, days=days)
         _register_if_trained(
@@ -280,17 +288,32 @@ def train_all(days=30, min_msgs=10):
             days=days,
             n_samples=results["anomaly"].get("users"),
         )
+        per_guild_anomaly = []
+        for g in GuildInfo.query.all():
+            ga = anomaly.train(min_msgs=min_msgs, days=days, guild_id=g.guild_id)
+            if ga.get("status") == "trained" and ga.get("users", 0) >= anomaly.PER_GUILD_MIN_USERS:
+                _register_if_trained(
+                    "anomaly",
+                    ga,
+                    ga.get("model_path"),
+                    days=days,
+                    guild_id=g.guild_id,
+                    n_samples=ga.get("users"),
+                )
+            per_guild_anomaly.append({"guild_id": g.guild_id, **ga})
+        if isinstance(results["anomaly"], dict):
+            results["anomaly"]["per_guild"] = per_guild_anomaly
     except Exception as e:
         results["anomaly"] = {"status": "error", "error": str(e)}
 
-    # 2. Score Corrector (admin correction feedback loop)
+    # 2. Score Corrector (decoupled from 30d window so full year of overrides applies)
     try:
-        results["corrector"] = corrector.train(days=days)
+        results["corrector"] = corrector.train(days=365)
         _register_if_trained(
             "corrector",
             results["corrector"],
             corrector.CORRECTOR_MODEL_PATH,
-            days=days,
+            days=365,
             n_samples=results["corrector"].get("corrections_used"),
             extra_artifact_paths=(corrector.SCALER_PATH,),
         )
@@ -303,20 +326,43 @@ def train_all(days=30, min_msgs=10):
     except Exception as e:
         results["burnout"] = {"status": "error", "error": str(e)}
 
-    # 3. Forecast for each guild
-    from database import GuildInfo
+    # 3b. Unaddressed ping risk + Graph Edge Fade
+    try:
+        results["unaddressed"] = unaddressed.train(days=180)
+        _register_if_trained(
+            "unaddressed",
+            results["unaddressed"],
+            unaddressed.RISK_MODEL_PATH,
+            days=180,
+            n_samples=results["unaddressed"].get("samples"),
+        )
+    except Exception as e:
+        results["unaddressed"] = {"status": "error", "error": str(e)}
 
+    try:
+        results["graph_fade"] = graph_ml.train_fade_model()
+        _register_if_trained(
+            "graph_fade",
+            results["graph_fade"],
+            graph_ml.GRAPH_FADE_PATH,
+            days=180,
+            n_samples=results["graph_fade"].get("samples"),
+        )
+    except Exception as e:
+        results["graph_fade"] = {"status": "error", "error": str(e)}
+
+    # 4. Forecast for each guild (full lifetime series, days=None)
     try:
         guilds = GuildInfo.query.all()
         forecast_results = []
         for g in guilds:
             try:
-                result = forecast.train(g.guild_id, days=days)
+                result = forecast.train(g.guild_id, days=None)
                 _register_if_trained(
                     "forecast",
                     result,
                     forecast.model_path("forecast", g.guild_id),
-                    days=days,
+                    days=365,
                     guild_id=g.guild_id,
                     n_samples=result.get("samples"),
                 )
@@ -332,15 +378,15 @@ def train_all(days=30, min_msgs=10):
     except Exception as e:
         results["forecast"] = {"status": "error", "error": str(e)}
 
-    # 5. Federated learning
+    # 5. Federated learning (lifetime BehaviorMetricDaily window)
     try:
-        results["federated"] = federated.train_federated(days=days)
+        results["federated"] = federated.train_federated(days=None)
         if results["federated"].get("round"):
             _register_model_artifact(
                 "federated",
                 federated.GLOBAL_MODEL_PATH,
                 results["federated"],
-                train_days=days,
+                train_days=365,
                 n_samples=results["federated"].get("total_messages"),
             )
             for client in results["federated"].get("clients_detail", []):
@@ -352,16 +398,16 @@ def train_all(days=30, min_msgs=10):
                     "federated_client",
                     client_path,
                     client,
-                    train_days=days,
+                    train_days=365,
                     guild_id=guild_id,
                     n_samples=client.get("train_count"),
                 )
     except Exception as e:
         results["federated"] = {"status": "error", "error": str(e)}
 
-    # 6. Growth models per guild
+    # 6. Growth models per guild (full lifetime calendar series, decoupled from days=30)
     try:
-        growth_results = train_growth_all(days=days)
+        growth_results = train_growth_all(days=None)
         results["growth"] = {"guilds": len(growth_results), "results": growth_results}
     except Exception as e:
         results["growth"] = {"status": "error", "error": str(e)}
@@ -534,8 +580,30 @@ def get_model_health():
         # Per-lead-bucket accuracy
         health["forecast_accuracy_by_lead_bucket"] = daily.get("by_lead_bucket", {})
 
-        # Drift detection uses deduped daily accuracy only
-        if daily_acc is not None and daily.get("samples", 0) >= 2:
+        # Drift detection evaluates active guilds only (exclude 0-activity guilds)
+        active_cutoff = datetime.utcnow() - timedelta(hours=72)
+        active_gids = {
+            gid
+            for (gid,) in db.session.query(MessageRecord.guild_id)
+            .filter(MessageRecord.created_at >= active_cutoff)
+            .distinct()
+            .all()
+        }
+        active_accs = []
+        active_samples = 0
+        for gid in active_gids:
+            gm = forecast.get_accuracy_metrics(days=7, guild_id=gid).get("daily", {})
+            if gm.get("samples", 0) > 0 and gm.get("accuracy_pct") is not None:
+                active_accs.append((gm["accuracy_pct"], gm["samples"]))
+                active_samples += gm["samples"]
+        if active_accs and active_samples >= 2:
+            weighted_acc = sum(a * s for a, s in active_accs) / active_samples
+            if weighted_acc < 50:
+                health["drift_detected"] = True
+                health["drift_reasons"].append(
+                    f"Active-guild forecast accuracy {round(weighted_acc, 1)}% ({active_samples} runs) < 50%"
+                )
+        elif daily_acc is not None and daily.get("samples", 0) >= 2 and not active_gids:
             if daily_acc < 50:
                 health["drift_detected"] = True
                 health["drift_reasons"].append(
